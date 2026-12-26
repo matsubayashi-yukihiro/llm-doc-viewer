@@ -1,16 +1,18 @@
 """Exercise directory imports with independent, temporary source and library trees."""
 
 import io
+import json
 import os
 import threading
 import time
+from pathlib import Path
 
 import pymupdf as pdf
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from folio import directories, workspace
+from folio import directories, llm
 from folio import storage as st
 from folio.app import app
 
@@ -476,24 +478,59 @@ def test_identical_markdown_in_two_folders_uses_only_each_folders_images(client,
     assert sync(client, task)["unchanged"] == 2
 
 
-def test_workspace_refresh_detects_an_image_only_edit(client, source, tmp_path):
-    (source / "report.md").write_text("# Report\n\n![Chart](chart.png)")
+@pytest.mark.parametrize("order", ["image", "image-first", "text-first"])
+def test_workspace_refresh_with_related_image(client, source, tmp_path, monkeypatch, order):
+    report = source / "report.md"
+    initial = "# Report\n\n![Chart](chart.png)"
+    revised = initial.replace("Report", "Revised")
+    report.write_text(initial)
     chart = source / "chart.png"
     chart.write_bytes(png())
     task = register(client, source)
     assert finished(client, task["id"])["result"]["added"] == 1
     first = docs(client)[0]["id"]
-    with st.db() as con:
-        access = workspace.access(con, [first])
-    work = workspace.Workspace(access, [first], app.state.directories)
-    work.output = tmp_path / "output"
-    work.output.mkdir()
-    work.trace["commands"] = 1
-    chart.write_bytes(png("blue"))
-    work.finish()
-    assert not work.trace["warnings"]
-    (latest,) = work.trace["files"]
-    assert latest["id"] == docs(client)[0]["id"] != first
+
+    def complete(plan):
+        work = plan["_workspace"]
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        work.cli(scratch, "/bin/true")
+        result = work.related(str(chart))
+        copy = Path(json.loads(result["contentItems"][0]["text"])["paths"][0])
+        copy.write_bytes(png("blue"))
+        if order != "image":
+            result = work.file(1, None)
+            copy = Path(json.loads(result["contentItems"][0]["text"])["paths"][0])
+            copy.write_text(revised)
+        work.trace["commands"] = 1
+        work.finish()
+        return "変更案", plan["model"]
+
+    monkeypatch.setenv("FOLIO_PROVIDER", "codex")
+    monkeypatch.setenv("FOLIO_CODEX_BIN", "/bin/true")
+    monkeypatch.setattr(llm, "complete", complete)
+    base = "/api/docs/" + first
+    req = dict(q="図を修正して", mode="live", origin={"type": "doc"}, scope="search")
+    req["confirm"] = client.post(base + "/preview", json=req).raise_for_status().json()["confirm"]
+    client.post(base + "/ask", json=req).raise_for_status()
+    work = client.get(base).json()["threads"][0]["messages"][-1]["trace"]["work"]
+    urls = {Path(e["path"]): "/api/edits/" + e["id"] for e in work["edits"]}
+    assert chart.read_bytes() == png() and docs(client)[0]["id"] == first
+    paths = [chart] if order == "image" else [chart, report]
+    if order == "text-first":
+        paths.reverse()
+    assert set(urls) == set(paths)
+    previous = first
+    for path in paths:
+        client.get(urls[path] + "/diff").raise_for_status()
+        result = client.post(urls[path], json={"action": "overwrite"})
+        applied = result.raise_for_status().json()
+        assert not applied["warnings"]
+        (latest,) = applied["files"]
+        assert latest["id"] == docs(client)[0]["id"] != previous
+        previous = latest["id"]
+    assert chart.read_bytes() == png("blue")
+    assert report.read_text() == (initial if order == "image" else revised)
     assert sync(client, task)["unchanged"] == 1
 
 

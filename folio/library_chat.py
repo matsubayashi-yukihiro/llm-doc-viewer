@@ -509,6 +509,8 @@ def save(req, prepared, result, jobs):
                 created and created["id"],
             ),
         )
+        if work := plan.get("_workspace"):
+            work.save(con, turn=turn)
 
     if book is not None:
         ext = ".html" if trace["task"] == "html" else ".md"

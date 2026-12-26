@@ -1178,6 +1178,7 @@ def test_dynamic_search_and_isolation(client, tmp_path, monkeypatch, stub):
         "inspect_pdf",
         "run_python",
         "workspace_file",
+        "workspace_path",
         "workspace_shell",
         "workspace_patch",
     }

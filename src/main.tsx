@@ -539,6 +539,18 @@ function Workspace({
           locate={locate}
           select={select}
           refresh={refresh}
+          edited={(mid, work) => {
+            change((prev) => ({
+              ...prev,
+              threads: prev.threads.map((t) => ({
+                ...t,
+                messages: t.messages.map((m) =>
+                  m.id === mid ? { ...m, trace: { ...m.trace, work } } : m,
+                ),
+              })),
+            }))
+            if (work.files.length) void reload().catch((err) => report(err.message))
+          }}
           report={report}
           settings={() => setModal("settings")}
         />

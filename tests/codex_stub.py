@@ -66,6 +66,7 @@ with open(os.environ["STUB_LOG"], "a") as log:
                 fs = config["permissions"][profile]["filesystem"]
                 assert fs[os.getcwd()] == "write" and fs[":minimal"] == "read"
                 roots = [p for p, access in fs.items() if access == "write" and p != os.getcwd()]
+                assert not roots
                 sandbox.update(type="workspaceWrite", writableRoots=roots,
                                excludeSlashTmp=True, excludeTmpdirEnvVar=True)
                 if mode == "unsafe":
@@ -167,7 +168,7 @@ with open(os.environ["STUB_LOG"], "a") as log:
                     crop = call("inspect_pdf", args)["result"]["contentItems"]
                     assert "Diagram A" in crop[0]["text"] and "基準線" in crop[0]["text"]
                     assert crop[1]["imageUrl"].startswith("data:image/png;base64,")
-            if mode == "edit" or (
+            if mode in ("edit", "edit_failed") or (
                 mode == "browser" and "TEST_EDIT_COPY" in str(msg["params"]["input"][-1])
             ):
                 assert {"workspace_shell", "workspace_file", "workspace_patch"} <= tools
@@ -181,7 +182,12 @@ with open(os.environ["STUB_LOG"], "a") as log:
                 if target["mode"] == "copy":
                     assert dest.parent == Path.cwd() / "output"
                 else:
-                    assert dest.parent == Path(roots[0])
+                    assert target["mode"] == "proposal"
+                    assert dest.parent.parent == Path.cwd()
+                    original_path = Path(target["originals"][0])
+                    assert fs[str(original_path.parent)] == "read"
+                    assert original_path.name == dest.name
+                    assert original_path.read_bytes() == dest.read_bytes()
                 # Simulate a single edit of a test fixture, never run the argv.
                 emit(id=49, method="item/tool/call",
                      params={**params, "tool": "workspace_shell",
@@ -191,7 +197,7 @@ with open(os.environ["STUB_LOG"], "a") as log:
                 command = request["params"]
                 assert command["permissionProfile"] == profile
                 assert command["command"][-1] == "edit-fixture"
-                assert command["cwd"] == (roots[0] if roots else os.getcwd())
+                assert command["cwd"] == os.getcwd()
                 assert dest.name in ("reading.html", "reading.md")
                 original = dest.read_bytes()
                 assert b"file-preview" in original
@@ -260,7 +266,7 @@ with open(os.environ["STUB_LOG"], "a") as log:
             )
             emit(method="item/completed", params={**params, "item": item})
             turn = {"id": "a", "status": "completed", "items": [item]}
-            if mode == "limit":
+            if mode in ("limit", "edit_failed"):
                 turn.update(status="failed", error={"codexErrorInfo": "usageLimitExceeded"})
             emit(method="turn/completed", params={"threadId": "t", "turn": turn})
             if mode in ("skip_read", "retry") and turns == 1:

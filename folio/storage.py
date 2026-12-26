@@ -91,6 +91,10 @@ CREATE TABLE IF NOT EXISTS library_turns(
  id TEXT PRIMARY KEY, thread TEXT REFERENCES library_threads, question TEXT, answer TEXT,
  trace TEXT, files TEXT, applied INTEGER DEFAULT 0, created TEXT REFERENCES documents);
 CREATE INDEX IF NOT EXISTS library_history ON library_turns(thread);
+CREATE TABLE IF NOT EXISTS pending_edits(
+ id TEXT PRIMARY KEY, message TEXT REFERENCES messages, turn TEXT REFERENCES library_turns,
+ target TEXT NOT NULL, content BLOB NOT NULL,
+ CHECK ((message IS NULL) != (turn IS NULL)));
 CREATE TABLE IF NOT EXISTS library_forks(
  thread TEXT PRIMARY KEY REFERENCES library_threads, root TEXT NOT NULL REFERENCES library_threads,
  parent TEXT NOT NULL REFERENCES library_turns, question_only INTEGER NOT NULL,

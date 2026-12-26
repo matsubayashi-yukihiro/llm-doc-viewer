@@ -552,7 +552,14 @@ export function LibraryChat({
                     onContextMenu={(e) => branchFromSelection(e, index, "answer")}
                   />
                   <Calculations runs={t.trace.calculations} />
-                  <WorkspaceFiles work={t.trace.work} open={open} />
+                  <WorkspaceFiles work={t.trace.work} open={open} changed={(work) => {
+                    setTabs((list) => list.map((item) => ({
+                      ...item,
+                      turns: item.turns.map((turn) => turn.id === t.id
+                        ? { ...turn, trace: { ...turn.trace, work } } : turn),
+                    })))
+                    if (work.files.length) void reload().catch((err) => report(err.message))
+                  }} />
                   {t.trace.matches?.map((d) => (
                     <button
                       key={d.id}

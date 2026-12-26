@@ -1,5 +1,6 @@
 """File editing via the App Server protocol, never with real library data."""
 
+import json
 import os
 import queue
 import shutil
@@ -12,7 +13,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from folio import llm, workspace
+from folio import edits, llm, workspace
 from folio import storage as st
 from folio.app import app
 
@@ -51,6 +52,21 @@ def preview(c, base):
     return c.post(base + "/preview", json=REQUEST).raise_for_status().json()
 
 
+def propose(c, doc):
+    base = "/api/docs/" + doc
+    req = {**REQUEST, "confirm": preview(c, base)["confirm"]}
+    c.post(base + "/ask", json=req).raise_for_status()
+    return c.get(base).json()["threads"][0]["messages"][-1]["trace"]["work"]
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
+def test_diff_bounds_and_missing_final_newline(ending):
+    assert edits.text_diff(b"", ending * (edits.MAX_DIFF_LINES + 1)) is None
+    diff = edits.text_diff(b"old" + ending, b"new" + ending + b"last")
+    assert "-old" in diff and "+new" in diff and "+last" in diff
+    assert diff.count("末尾に改行なし") == 1
+
+
 @pytest.mark.parametrize("library", [False, True])
 def test_edit_synced_original_and_reopen_revision(client, tmp_path, library):
     path, doc = sync_doc(client, tmp_path / '資料 "test"' / "docs")
@@ -70,22 +86,140 @@ def test_edit_synced_original_and_reopen_revision(client, tmp_path, library):
             .raise_for_status()
             .json()
         )
-        assert resp["created"]
-        trace = client.get("/api/library/threads/" + resp["thread"]).json()[0]["trace"]
+        assert not resp["created"]
+
+        def saved():
+            return client.get("/api/library/threads/" + resp["thread"]).json()[0]["trace"]["work"]
     else:
         plan = preview(client, base)
         assert plan["workspace"]["roots"] == [str(path.parent)]
         assert plan["workspace"]["links"][doc][0]["relative"] == path.name
         client.post(base + "/ask", json={**REQUEST, "confirm": plan["confirm"]}).raise_for_status()
-        trace = client.get(base).json()["threads"][0]["messages"][-1]["trace"]
+
+        def saved():
+            return client.get(base).json()["threads"][0]["messages"][-1]["trace"]["work"]
+
+    work = saved()
+    assert work["commands"] == 1 and not work["warnings"] and not work["files"]
+    (edit,) = work["edits"]
+    assert edit["path"] == str(path) and edit["status"] == "pending"
+    url = "/api/edits/" + edit["id"]
+    assert client.get(url + "/download").text == "# file-revised\n"
+    diff = client.get(url + "/diff").json()
+    assert "-# file-preview" in diff and "+# file-revised" in diff
+    assert client.post(url, json={}).status_code == 422
+    assert client.post(url, json={"action": "overwrite", "path": "/other"}).status_code == 422
+    assert client.post(url, json={"action": "create"}).status_code == 409
+    assert path.read_text() == "# file-preview\n"
+    assert client.get("/api/library").json()["archive"] == 0
+    assert preview(client, base)["workspace"]["roots"] == [str(path.parent)]
+    applied = client.post(url, json={"action": "overwrite"}).raise_for_status().json()
+    assert applied == saved() and applied["edits"][0]["status"] == "applied"
+    assert client.post(url, json={"action": "overwrite"}).status_code == 409
+    assert client.get(url + "/download").status_code == 409
     assert path.read_text() == "# file-revised\n"
-    assert trace["work"]["commands"] == 1 and not trace["work"]["warnings"]
-    (updated,) = trace["work"]["files"]
+    (updated,) = applied["files"]
     assert updated["id"] != doc
     assert client.get("/api/docs/" + updated["id"] + "/download").content == path.read_bytes()
     assert client.get(base + "/download").text == "# file-preview\n"
     assert client.get("/api/library").json()["archive"] == 1
     assert preview(client, base)["workspace"]["roots"] == []
+
+
+@pytest.mark.parametrize("change", ["none", "modify", "replace", "symlink", "unlink", "hardlink"])
+def test_discard_and_conflicts_leave_original_alone(client, tmp_path, change):
+    path, doc = sync_doc(client, tmp_path / "docs")
+    (edit,) = propose(client, doc)["edits"]
+    url = "/api/edits/" + edit["id"]
+    other = tmp_path / "other.md"
+    other.write_text("# someone else's work")
+    if change == "modify":
+        path.write_text("# file-edited!\n")
+    elif change == "replace":
+        other.replace(path)
+    elif change == "symlink":
+        path.unlink()
+        path.symlink_to(other)
+    elif change == "hardlink":
+        (tmp_path / "second").hardlink_to(path)
+    elif change == "unlink":
+        key = client.get("/api/docs/" + doc).json()["sync"]["source"]
+        client.delete("/api/library/directories/" + key).raise_for_status()
+    before = path.read_bytes()
+    if change != "none":
+        assert client.post(url, json={"action": "overwrite"}).status_code == 409
+        assert client.get(url + "/diff").status_code == 409
+    result = client.post(url, json={"action": "discard"}).raise_for_status().json()
+    assert result["edits"][0]["status"] == "discarded" and not result["files"]
+    assert client.post(url, json={"action": "overwrite"}).status_code == 409
+    assert client.get(url + "/download").status_code == 409
+    assert path.read_bytes() == before
+    assert client.get("/api/library").json()["archive"] == 0
+    with st.db() as con:
+        assert not con.execute("SELECT * FROM pending_edits").fetchall()
+
+
+def test_independent_decisions_for_related_and_new_files(client, tmp_path, monkeypatch):
+    path, doc = sync_doc(client, tmp_path / "docs")
+    root = tmp_path / "extras"
+    root.mkdir()
+    monkeypatch.setenv("FOLIO_WORKSPACE_ROOTS", str(root))
+    asset = root / "asset.bin"
+    asset.write_bytes(b"before")
+    asset.chmod(0o640)
+    new, collision = root / "new.md", root / "collision.md"
+
+    def complete(plan):
+        work = plan["_workspace"]
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        work.cli(scratch, tmp_path / "codex")
+        assert not work.related(str(path))["success"]
+        assert not work.related(str(root / ".." / "secret"))["success"]
+        assert not work.related(str(tmp_path / "other"))["success"]
+        for filename in (asset, new, collision):
+            data = json.loads(work.related(str(filename))["contentItems"][0]["text"])
+            copy = Path(data["paths"][0])
+            copy.write_bytes(b"after\0" if filename == asset else b"# New")
+            assert work.related(str(filename))["success"]
+        # A read or an identical rewrite must not generate a proposal.
+        data = json.loads(work.file(1, None)["contentItems"][0]["text"])
+        Path(data["paths"][0]).write_bytes(path.read_bytes())
+        work.trace["patches"] = 4
+        work.finish()
+        return "変更案", plan["model"]
+
+    monkeypatch.setattr(llm, "complete", complete)
+    work = propose(client, doc)
+    urls = {Path(edit["path"]): "/api/edits/" + edit["id"] for edit in work["edits"]}
+    assert set(urls) == {asset, new, collision}
+    assert not new.exists() and not collision.exists()
+    assert client.get(urls[asset] + "/diff").json() is None
+    assert asset.read_bytes() == b"before"
+    client.post(urls[asset], json={"action": "overwrite"}).raise_for_status()
+    assert asset.read_bytes() == b"after\0" and asset.stat().st_mode & 0o777 == 0o640
+    assert not new.exists() and not collision.exists()
+    collision.write_text("other work")
+    assert client.post(urls[collision], json={"action": "create"}).status_code == 409
+    assert collision.read_text() == "other work"
+    result = client.post(urls[new], json={"action": "create"}).raise_for_status().json()
+    assert new.read_text() == "# New"
+    assert [edit["status"] for edit in result["edits"]] == ["applied", "applied", "pending"]
+    assert path.read_text() == "# file-preview\n"
+
+
+def test_failed_answer_cannot_publish_or_leave_pending_edits(client, tmp_path, monkeypatch):
+    path, doc = sync_doc(client, tmp_path / "docs")
+    base = "/api/docs/" + doc
+    monkeypatch.setenv("STUB_MODE", "edit_failed")
+    result = client.post(
+        base + "/ask", json={**REQUEST, "confirm": preview(client, base)["confirm"]}
+    )
+    assert result.status_code == 429
+    assert path.read_text() == "# file-preview\n"
+    assert not client.get(base).json()["threads"]
+    with st.db() as con:
+        assert not con.execute("SELECT * FROM pending_edits").fetchall()
 
 
 def test_edit_unlinked_html_is_new_document(client):
@@ -144,7 +278,8 @@ def test_protected_paths_and_symlink_swap(client, tmp_path, monkeypatch):
     profile = tomllib.loads("\n".join(argv[1::2]))["permissions"][work.profile]
     assert profile["network"]["enabled"] is False
     fs = profile["filesystem"]
-    assert {p for p, mode in fs.items() if mode == "write"} == {str(root), str(scratch)}
+    assert {p for p, mode in fs.items() if mode == "write"} == {str(scratch)}
+    assert fs[str(root)] == "read"
     for path in (st.ROOT, st.HOME, Path.home() / ".codex"):
         assert fs[str(path)] == "deny"
         assert not workspace.allowed(path)

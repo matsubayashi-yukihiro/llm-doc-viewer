@@ -2699,3 +2699,71 @@ button.waiting {
 .calculations .failed {
   color: var(--error);
 }
+.file-edit {
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.file-edit[data-status="pending"] {
+  border-color: var(--accent-border);
+}
+.file-edit[data-status="applied"] strong,
+.file-edit .added {
+  color: var(--success);
+}
+.file-edit .removed,
+.file-edit [role="alert"] {
+  color: var(--error);
+}
+.edit-path {
+  margin-top: 5px;
+  white-space: pre-wrap;
+  color: var(--secondary);
+}
+.edit-info,
+.edit-buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.edit-info {
+  justify-content: space-between;
+  color: var(--sub);
+  font-size: 12px;
+}
+.edit-info a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent);
+  text-decoration: none;
+}
+.edit-info svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+.file-edit summary {
+  cursor: pointer;
+  margin-top: 8px;
+}
+.file-edit pre {
+  background: var(--surface);
+  white-space: pre-wrap;
+  max-height: min(18em, 25dvh);
+  overflow: auto;
+  padding: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.edit-buttons {
+  justify-content: flex-end;
+}
+.edit-buttons button {
+  padding: 7px 12px;
+}

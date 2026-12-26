@@ -92,12 +92,20 @@ export class SectionChoice extends Error {
   }
 }
 export type Calculation = { code: string; output: string; ok: boolean; plots: string[] }
+export type FileEdit = {
+  id: string
+  path: string
+  before: number | null
+  after: number
+  status: "pending" | "discarded" | "applied"
+}
 export type Work = {
   roots: string[]
   commands: number
   patches: number
   files: FileInfo[]
   warnings: string[]
+  edits?: FileEdit[]
 }
 export type Trace = {
   work?: Work

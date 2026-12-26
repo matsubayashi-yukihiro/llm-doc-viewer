@@ -393,18 +393,6 @@ class Worker(threading.Thread):
                         return task
                 self.changed.wait(timeout)
 
-    def refresh_file(self, link):
-        """Reindex an edited original using the same versioning as a full sync."""
-        path = Path(link["relative"])
-        with directory(Path(link["path"])) as root:
-            with directory(path.parent, root) as parent:
-                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-                # A referenced figure can change independently of the Markdown.
-                if signature(current) == link["stamp"] and not link["has_images"]:
-                    return None
-        updated = self.reload_file(link["source"], link["relative"])
-        return updated if updated["id"] != link["doc"] else None
-
     def reload_file(self, key, relative):
         # Resolve the registered file again under the sync lock. A background
         # sync may already have replaced the version still open in the reader.

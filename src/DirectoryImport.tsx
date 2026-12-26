@@ -193,7 +193,7 @@ export function DirectoryDialog({ library, destination, status, close, open }: P
                   ? "今すぐ同期し、以降はサーバー起動時と5分ごとに確認します。"
                   : "初回の取り込み後は「今すぐ同期」で更新します。") +
                 "同期処理は原本を変更しません。旧版や同期元で削除された文書は「同期履歴」に残ります。" +
-                "Codex のファイル操作では同期元フォルダ全体を読み書きできます。"}
+                "Codex は同期元フォルダ全体を読み取れます。原本の上書きにはファイルごとに許可が必要です。"}
           </small>
         </form>
         {(error || status.error) && (

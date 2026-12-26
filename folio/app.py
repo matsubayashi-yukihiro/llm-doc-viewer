@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import APP_NAME, catalog, codex, directories, library_chat, llm, markdown_images, markup, naming
+from . import APP_NAME, catalog, codex, directories, edits, library_chat, llm, markdown_images, markup, naming
 from . import storage as st
 from .calculations import save_plots
 from .context import Question, freeze, lineage, plan, resolve
@@ -72,6 +72,7 @@ app = FastAPI(
 )
 app.include_router(catalog.router)
 app.include_router(directories.router)
+app.include_router(edits.router)
 app.include_router(library_chat.router)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
 
@@ -559,6 +560,8 @@ def save_answer(doc, req, body, answer, model):
             ],
         )
         con.executemany("INSERT INTO refs VALUES(?,?)", [(user, r) for r in trace["refs"]])
+        if work := body.get("_workspace"):
+            work.save(con, message=reply)
         if req.tab:
             con.execute(
                 "UPDATE tabs SET tip=?,label=CASE WHEN label='' THEN ? ELSE label END WHERE id=?",

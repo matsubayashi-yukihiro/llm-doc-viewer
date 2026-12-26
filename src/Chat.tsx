@@ -41,6 +41,7 @@ import {
   type Plan,
   type Target,
   type Source,
+  type Work,
 } from "./api"
 import { Modal, Icon } from "./ui"
 import { Sidebar } from "./Sidebar"
@@ -85,6 +86,7 @@ type Props = ModelControls & {
   select: (thread: Thread, tab?: string, jump?: boolean, mid?: string) => void
   locate: (o: Origin) => void
   refresh: (target?: Target) => Promise<void>
+  edited: (id: string, work: Work) => void
   width?: number
   update: (width?: number) => void
   close: () => void
@@ -293,6 +295,7 @@ export function Chat({
   select,
   locate,
   refresh,
+  edited,
   width,
   update,
   close,
@@ -611,7 +614,7 @@ export function Chat({
             </div>
             <AnswerBody id={id} text={m.text} trace={m.trace} toSource={toSource} onContextMenu={onContextMenu} />
             <Calculations runs={m.trace.calculations} />
-            <WorkspaceFiles work={m.trace.work} open={open} />
+            <WorkspaceFiles work={m.trace.work} open={open} changed={(work) => edited(m.id, work)} />
             {actions}
           </div>
         )}
