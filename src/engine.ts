@@ -17,6 +17,19 @@ GlobalWorkerOptions.workerSrc = worker
 let sharedWorker: PDFWorker | undefined
 let workerUsers = 0
 
+// Only release tasks after their initial handshake has settled. Terminating
+// PDF.js earlier throws inside the shared worker.
+async function release(task: ReturnType<typeof getDocument>) {
+  try {
+    await task.destroy()
+  } finally {
+    if (--workerUsers === 0) {
+      sharedWorker?.destroy()
+      sharedWorker = undefined
+    }
+  }
+}
+
 export type Outline = { title: string; level: number; go: () => void }
 type Events = {
   page: (page: number) => void
@@ -76,7 +89,7 @@ export class Engine {
   readonly find = new PDFFindController({ eventBus: this.bus, linkService: this.links })
   readonly controller = new AbortController()
   readonly viewer: PDFViewer
-  readonly task: ReturnType<typeof getDocument>
+  private task?: ReturnType<typeof getDocument>
   private observer: ResizeObserver
   private layer: HTMLDivElement
   private marks: Thread[] = []
@@ -96,13 +109,14 @@ export class Engine {
   private frame = 0
   constructor(
     readonly panel: HTMLDivElement,
-    doc: string,
+    private doc: string,
     start: Position | undefined,
     private events: Events,
     private history: Position[],
   ) {
     const eventBus = this.bus
     const signal = this.controller.signal
+    this.saved = start
     this.links.externalLinkEnabled = false
     this.viewer = new PDFViewer({
       container: panel,
@@ -129,12 +143,13 @@ export class Engine {
       return go(dest)
     }
     eventBus.on("pagesinit", () => {
+      const start = this.saved
       this.viewer.currentScaleValue = start?.scale || "auto"
       if (start?.rotation) this.viewer.pagesRotation = start.rotation
       this.initialized = true
       this.oldWidth = panel.clientWidth
       this.oldHeight = panel.clientHeight
-      if (start) this.restore(start)
+      if (start) this.restore({ ...start, page: Math.min(start.page, this.viewer.pagesCount) })
       if (this.pendingJump) {
         this.go(this.pendingJump)
         this.pendingJump = undefined
@@ -173,9 +188,13 @@ export class Engine {
       this.queueDraw()
     })
     this.observer.observe(panel)
-    this.task = getDocument({
+    void this.load()
+  }
+  async load() {
+    const { signal } = this.controller
+    const task = getDocument({
       worker: (sharedWorker ??= new PDFWorker()),
-      url: "/api/docs/" + doc + "/file",
+      url: "/api/docs/" + this.doc + "/file",
       cMapUrl: "/pdf/cmaps/",
       cMapPacked: true,
       wasmUrl: "/pdf/wasm/",
@@ -185,41 +204,53 @@ export class Engine {
       enableXfa: false,
     })
     workerUsers++
-    this.task.promise
-      .then(async (file) => {
-        if (signal.aborted) return
-        bindPageCount(file)
-        // PDFViewer starts its own first-page request in setDocument. If the
-        // tab closes mid-request it can reject the *next* pages promise after
-        // reset. Resolve the cached page here, while cancellation is ours.
-        await file.getPage(1)
-        if (signal.aborted) return
-        // Don't initialize auto zoom against a detached, zero-width panel.
-        if (this.suspended) this.pendingFile = file
-        else this.showFile(file)
-        const list: Outline[] = []
-        type Item = NonNullable<Awaited<ReturnType<typeof file.getOutline>>>[number]
-        const add = (item: Item, level: number) => {
-          if (item.dest)
-            list.push({
-              title: item.title,
-              level,
-              go: () => void this.links.goToDestination(item.dest!),
-            })
-          item.items.forEach((c) => add(c, level + 1))
-        }
-        const outline = await file.getOutline().catch(() => null)
-        outline?.forEach((item) => add(item, 0))
-        if (!signal.aborted) events.outline(list)
-      })
-      .catch((err) => {
-        if (signal.aborted) return
-        events.error(
-          err.name === "PasswordException"
+    try {
+      const file = await task.promise
+      if (signal.aborted) return
+      bindPageCount(file)
+      // Resolve PDFViewer's first-page request before swapping documents so
+      // a failed reload leaves the current pages and position intact.
+      await file.getPage(1)
+      if (signal.aborted) return
+      if (this.task) {
+        this.saved = this.position() ?? this.saved
+        clearTimeout(this.timer)
+        this.initialized = false
+        this.viewer.setDocument(null as never)
+        void release(this.task)
+      }
+      this.task = task
+      // Don't initialize auto zoom against a detached, zero-width panel.
+      if (this.suspended) this.pendingFile = file
+      else this.showFile(file)
+      void this.readOutline(file)
+      return true
+    } catch (err) {
+      if (!signal.aborted)
+        this.events.error(
+          (err as Error).name === "PasswordException"
             ? "パスワード保護されたPDFは開けません。"
             : "文書を表示できません。" + String(err),
         )
-      })
+    } finally {
+      if (this.task !== task) void release(task)
+    }
+  }
+  private async readOutline(file: PDFDocumentProxy) {
+    const list: Outline[] = []
+    type Item = NonNullable<Awaited<ReturnType<typeof file.getOutline>>>[number]
+    const add = (item: Item, level: number) => {
+      if (item.dest)
+        list.push({
+          title: item.title,
+          level,
+          go: () => void this.links.goToDestination(item.dest!),
+        })
+      item.items.forEach((c) => add(c, level + 1))
+    }
+    const outline = await file.getOutline().catch(() => null)
+    outline?.forEach((item) => add(item, 0))
+    if (!this.controller.signal.aborted && this.task === file.loadingTask) this.events.outline(list)
   }
   private showFile(file: PDFDocumentProxy) {
     this.links.setDocument(file)
@@ -269,19 +300,7 @@ export class Engine {
     clearTimeout(this.flashTimer)
     cancelAnimationFrame(this.frame)
     this.viewer.setDocument(null as never)
-    // Terminating PDF.js during its initial handshake throws inside the worker.
-    // The abort signal above already prevents a late load from touching the UI.
-    const release = async () => {
-      try {
-        await this.task.destroy()
-      } finally {
-        if (--workerUsers === 0) {
-          sharedWorker?.destroy()
-          sharedWorker = undefined
-        }
-      }
-    }
-    void this.task.promise.then(release, release)
+    if (this.task) void release(this.task)
   }
   page(n: number) {
     return this.viewer.getPageView(n - 1)
@@ -333,6 +352,9 @@ export class Engine {
     if (!pos) return
     this.restore({ ...pos, scale, rotation: (pos.rotation + (rotate ? 90 : 0)) % 360 })
     if (scale === "page-fit" && !rotate) this.goPage(pos.page, false)
+    // Adding or removing a scrollbar changes the viewport. Until the resize
+    // observer runs, capture() skips this size and would restore the old zoom.
+    this.saved = this.position()
   }
   push() {
     const point = this.position()

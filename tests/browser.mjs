@@ -365,6 +365,39 @@ async function checkReaderTheme() {
   await p.fill("#question", "")
   console.log("themes: welcome, system changes, persistence, page colors and reading state")
 }
+async function checkReaderReload() {
+  const id = await docId()
+  const file = "**/docs/" + id + "/file"
+  const before = await select(pdfPage(3) + " canvas").elementHandle()
+  const zoom = await p.innerText("#zoom option:checked")
+  await p.fill("#question", "再読み込み前の下書き")
+  await p.route(file, (route) => route.abort(), { times: 1 })
+  await click('#reload[aria-label="文書を再読み込み"]')
+  await wait('#toast:has-text("文書を表示できません")')
+  assert(await before.evaluate((el) => el.isConnected))
+  const held = new Promise((resolve) => {
+    void p.route(file, resolve, { times: 1 })
+  })
+  await click("#reload")
+  const request = await Promise.race([held, sleep(6500)])
+  assert(request && await p.isDisabled("#reload"))
+  const top = await select("#viewer").evaluate((el) => {
+    el.scrollTop += 31
+    return el.scrollTop
+  })
+  await request.continue()
+  await wait("#reload:enabled")
+  await rendered(3)
+  assert.equal(await before.evaluate((el) => el.isConnected), false)
+  assert.equal(await docId(), id)
+  assert.equal(await p.inputValue("#page"), "3")
+  assert.equal(await p.innerText("#zoom option:checked"), zoom)
+  assert(Math.abs((await position()) - top) < 3)
+  await checkAnchor(3, [0.442, 0.071, 0.203, 0.856])
+  assert.equal(await p.inputValue("#question"), "再読み込み前の下書き")
+  await p.fill("#question", "")
+  console.log("reader reload: retry, position, zoom, rotation, marks and draft")
+}
 async function checkScrollbar() {
   const splitter = await select("#splitter").boundingBox()
   const y = splitter.y + splitter.height / 2
@@ -405,7 +438,7 @@ async function checkMarkup() {
     assert(accept.split(",").includes(ext))
   const chooser = p.waitForEvent("filechooser")
   await byText("ファイルを選ぶ")
-  await (await chooser).setFiles({
+  await (await chooser).setFiles([{
     name: "実験ノート.md",
     mimeType: "text/markdown",
     buffer: Buffer.from(
@@ -414,9 +447,15 @@ async function checkMarkup() {
         "| 荷重の経路 | ちょうど触れる頂点高さ | 圧縮が生じる側 |\n| --- | --- | --- |\n" +
         "| 粒なしで直接触れる | $z=g$ | $x>0$ |\n| 頂点とウェハの間に一粒ある | $z=g-H$ | $x>-H$ |\n\n" +
         "$$\np(g) = \\int_0^\\infty \\rho(z) P(z-g)\\,dz\n$$\n\n" +
-        "## 計算\n\n~~~python\ndifference = 42 - 38\n~~~\n\n> 速度の単位は mm/s です。",
+        "## 計算\n\n~~~python\ndifference = 42 - 38\n~~~\n\n> 速度の単位は mm/s です。\n\n" +
+        "![TestFigure](測定.svg)",
     ),
-  })
+  }, {
+    name: "測定.svg",
+    mimeType: "image/svg+xml",
+    buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="36">' +
+      '<rect width="200" height="36" fill="#ff00ff"/></svg>'),
+  }])
   await wait('.docname:has-text("実験ノート.md")')
   await rendered(1)
   assert.equal(await p.innerText(".docname .badge"), "Markdown")
@@ -426,6 +465,14 @@ async function checkMarkup() {
   const note = (await select(pdfPage(1) + " .textLayer").textContent()).replace(/\s/g, "")
   assert(!note.includes("$") && !note.includes("\\int"))
   assert(note.includes("z=g−H") && note.includes("x>−H"))
+  assert(!note.includes("TestFigure"))
+  assert(await select(pdfPage(1) + " canvas").evaluate((canvas) => {
+    const pixels = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data
+    let magenta = 0
+    for (let i = 0; i < pixels.length; i += 4)
+      if (pixels[i] > 245 && pixels[i + 1] < 10 && pixels[i + 2] > 245) magenta++
+    return magenta > 500
+  }))
   await shot("markdown-math")
   const b = await word.boundingBox()
   await drag(b.x + 1, b.y + b.height / 2, b.x + b.width - 1, b.y + b.height / 2)
@@ -566,6 +613,12 @@ async function checkDocumentTabs() {
   assert.equal(requests.at(-1).stream, true)
   assert.equal(await p.innerText(".pending-answer .body"), "最初の段落です。")
   assert.deepEqual((await data()).threads, originalThreads)
+  const reloaded = p.waitForResponse("**/docs/" + first + "/file")
+  await click("#reload")
+  await reloaded
+  await wait("#reload:enabled")
+  await rendered(2)
+  assert.equal(await p.innerText(".pending-answer .body"), "最初の段落です。")
   await shot("streaming")
   await click(rotated)
   await wait("#question:enabled")
@@ -929,16 +982,47 @@ async function checkLibrary() {
     await byText("作成")
     await wait('.catalog-heading h2:has-text("' + name + '")')
   }
+  const depth = p.getByRole("combobox", { name: "フォルダの初期表示階層" })
+  const theory = '.folder-name[title="文献/理論"]'
+  assert(await p.getByRole("button", { name: "全部たたむ" }).isDisabled())
+  assert.equal(await depth.inputValue(), "all")
   await create("文献")
+  await depth.selectOption("1")
   await create("理論")
+  await wait(theory + '[aria-current="location"]')
   const fixture = join(folder, "収集資料")
   mkdirSync(join(fixture,"付録"),{recursive:true})
-  writeFileSync(join(fixture, "付録", "追加.md"), "# 付録内容")
+  writeFileSync(join(fixture, "付録", "追加.md"), "# 付録内容\n\n![図](../図.svg)")
+  writeFileSync(join(fixture, "図.svg"),
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="40"><circle cx="20" cy="20" r="15"/></svg>')
   writeFileSync(join(fixture, "ignored.txt"), "private")
+  const upload = p.waitForRequest((r) => r.url() === url + "/api/import")
   const chooseDirectory = p.waitForEvent("filechooser")
   await byText("フォルダを取り込む")
   await (await chooseDirectory).setFiles(fixture)
+  const form = (await upload).postDataBuffer().toString()
+  assert(form.includes('filename="収集資料/図.svg"') && !form.includes("ignored.txt"))
   await wait('.catalog-file:has-text("文献/理論/収集資料/付録")')
+  // Creating a folder reveals its path, but imported descendants still use the default.
+  assert.equal(await count(".folder-row"), 2)
+  await depth.selectOption("all")
+  assert.equal(await count(".folder-row"), 4)
+  await depth.selectOption("2")
+  assert.equal(await count(".folder-row"), 2)
+  await click('.tree-arrow[aria-expanded="false"]')
+  assert.equal(await count(".folder-row"), 3)
+  await click('.folder-row:has([title="文献"]) .tree-arrow')
+  assert.equal(await count(".folder-row"), 1)
+  await p.reload()
+  await wait(theory)
+  assert.equal(await depth.inputValue(), "2")
+  assert.equal(await count(".folder-row"), 2)
+  await shot("manager-folder-depth")
+  await depth.selectOption("1")
+  assert.equal(await count(".folder-row"), 1)
+  await depth.selectOption("all")
+  await click(theory)
+  console.log("folders: initial depth, new folder, import, manual toggles and reload")
   const chooser = p.waitForEvent("filechooser")
   await byText("ファイルを追加")
   await (await chooser).setFiles(Array.from({length:52},(_,i)=>({
@@ -1135,7 +1219,25 @@ async function checkDirectorySync() {
   await wait('.catalog-heading h2:has-text("ローカル資料")')
   await wait('.catalog-file:has-text("ローカル資料/ノート")')
   assert.equal(await count(".catalog-file"), 1)
+  await click(".catalog-file .catalog-open")
+  await rendered(1)
+  const original = await docId()
+  await p.selectOption("#zoom", "1.5")
+  await p.fill("#question", "旧版のメモ")
+  writeFileSync(note, "# Reloaded")
+  await click("#reload")
+  await wait('.textLayer:has-text("Reloaded")')
+  assert.notEqual(await docId(), original)
+  assert.equal(await p.innerText("#zoom option:checked"), "150%")
+  assert.equal(await p.inputValue("#question"), "")
+  await click("#doc-" + original)
+  await wait('.textLayer:has-text("Local directory test")')
+  assert.equal(await p.inputValue("#question"), "旧版のメモ")
+  await click("#libraryTab")
   await p.reload()
+  await wait('.folder-name[data-tab-path="direct"]:has-text("同期履歴")')
+  await wait('.folder-name[title="ローカル資料/ノート"][data-tab-path="direct"]')
+  assert.equal(await count('.folder-name[data-tab-path]:has-text("未整理")'), 0)
   await openDialog()
   await wait(sourceRow)
   writeFileSync(note, "# Changed content")
@@ -1156,10 +1258,15 @@ async function checkDirectorySync() {
   await click(".folder-sync")
   await wait('.catalog-selection:has-text("1 件")')
   await p.setViewportSize({ width: 1440, height: 960 })
+  await click(".catalog-file .catalog-open")
+  await wait('.textLayer:has-text("Changed content")')
+  const current = await docId()
+  await p.fill("#question", "同期解除前の下書き")
+  await click("#libraryTab")
   await click('.folders button:has-text("同期履歴")')
   await wait('.catalog-heading h2:has-text("同期履歴")')
   await wait('.catalog-file:has-text("作業.md")')
-  assert.equal(await count(".catalog-file"), 2)
+  assert.equal(await count(".catalog-file"), 3)
   await openDialog()
   await click(sourceRow + ' input[type=checkbox]')
   await wait(sourceRow + ' .badge:has-text("自動同期")')
@@ -1175,7 +1282,91 @@ async function checkDirectorySync() {
   await wait('.directory-source:has-text("追加 1件")')
   await click(".directory-open")
   await wait('.catalog-file:has-text("一度だけ.md")')
+  writeFileSync(note, "# After unlink")
+  await click("#doc-" + current)
+  await click("#reload")
+  await wait('#toast:has-text("文書を再読み込みしました")')
+  await wait('.textLayer:has-text("Changed content")')
+  assert.equal(await docId(), current)
+  assert.equal(await p.inputValue("#question"), "同期解除前の下書き")
   console.log("directories: local path, resync, history, restart-safe settings, mobile, unlink, one-time import")
+}
+async function checkOpenFolderPaths() {
+  await p.evaluate(() => localStorage.clear())
+  await p.reload()
+  const depth = p.getByRole("combobox", { name: "フォルダの初期表示階層" })
+  const mark = (path, kind) => '.folder-name[title="' + path + '"][data-tab-path="' + kind + '"]'
+  const tab = (name) => select('#documentTabs [role=tab]:has-text("' + name + '")')
+  const find = async (name) => {
+    await p.fill(".catalog-search input", name)
+    const row = select('.catalog-file:has-text("' + name + '")')
+    await row.waitFor()
+    return row
+  }
+  const leaf = "文献/理論/収集資料/付録"
+  // This file is older than the 50 recent documents in the library response.
+  await depth.selectOption("1")
+  await (await find("追加.md")).locator(".catalog-open").click({ button: "middle" })
+  await wait(mark("文献", "ancestor"))
+  assert.equal(await count(".folder-tree [data-tab-path]"), 1)
+  assert.equal(await count(".catalog-file[data-open-tab]"), 1)
+  assert.equal(await count("#documentTabs [data-in-folder]"), 0)
+  assert((await tab("追加.md").getAttribute("title")).includes(leaf))
+  await p.reload()
+  await wait(mark("文献", "ancestor"))
+  assert.equal(await depth.inputValue(), "1")
+  await depth.selectOption("all")
+  await wait(mark(leaf, "direct"))
+  await wait(mark("文献/理論/収集資料", "ancestor"))
+  await wait(mark("文献/理論", "ancestor"))
+  assert.equal(await count(".folders [data-tab-path]"), 4)
+  await click(mark(leaf, "direct"))
+  await (await find("追加.md")).locator("input").check()
+  await p.getByRole("button", { name: "全部たたむ" }).click()
+  assert.equal(await count('.tree-arrow[aria-expanded="true"]'), 0)
+  assert.equal(await count(".folder-tree ul ul"), 0)
+  await wait(mark("文献", "ancestor"))
+  assert.equal(await depth.inputValue(), "all")
+  assert.equal(await p.innerText(".catalog-heading h2"), "付録")
+  assert.equal(await p.inputValue(".catalog-search input"), "追加.md")
+  assert(await p.isChecked(".catalog-file input"))
+  assert.equal(await count('.catalog-file[data-open-tab][data-selected="true"]'), 1)
+  assert.equal(await p.innerText("#documentTabs [data-in-folder]"), "追加.md")
+  await click('.folder-row:has([title="文献"]) .tree-arrow')
+  await wait(mark("文献/理論", "ancestor"))
+  assert.equal(await count('.tree-arrow[aria-expanded="true"]'), 1)
+  await p.reload()
+  await wait(mark(leaf, "direct"))
+  console.log("folders: collapse all levels, retain selection, tab path and default depth")
+  const other = await find("試験資料10.md")
+  await other.locator(".catalog-open").click({ button: "middle" })
+  await wait(mark("文献/理論", "direct"))
+  await click(mark("文献/理論", "direct"))
+  await wait('.catalog-file[data-open-tab]:has-text("追加.md")')
+  assert.equal(await count(".catalog-file[data-open-tab]"), 2)
+  assert.equal(await count("#documentTabs [data-in-folder]"), 2)
+  assert.equal(await count('.catalog-file[data-open-tab]:has-text("試験資料11.md")'), 0)
+  await shot("manager-open-paths")
+  await click(mark(leaf, "direct"))
+  await wait('.catalog-file[data-open-tab]:has-text("追加.md")')
+  assert.deepEqual(await p.locator("#documentTabs [data-in-folder]").allTextContents(), ["追加.md"])
+  await click('.folders button:has-text("すべての文書")')
+  await find("試験資料10.md")
+  await other.dragTo(select('.folder-name[title="文献/解析"]'))
+  await wait(mark("文献/解析", "direct"))
+  await wait(mark("文献/理論", "ancestor"))
+  await tab("追加.md").click({ button: "middle" })
+  await wait(mark("文献", "ancestor"))
+  assert.equal(await count(".folders [data-tab-path]"), 2)
+  await other.dragTo(select('.folder-name:has-text("未整理")'))
+  await wait('.folder-name[data-tab-path="direct"]:has-text("未整理")')
+  assert.equal(await count(".folder-tree [data-tab-path]"), 0)
+  await other.dragTo(select('.folder-name[title="文献/理論"]'))
+  await wait(mark("文献/理論", "direct"))
+  await tab("試験資料10.md").click({ button: "middle" })
+  assert.equal(await count(".folders [data-tab-path]"), 0)
+  assert.equal(await count(".catalog-file[data-open-tab]"), 0)
+  console.log("folders: tab paths, collapsed ancestors, restoration, shared parents, move and close")
 }
 const paneWidth = async (selector) => (await select(selector).boundingBox()).width
 async function resizePane(selector, dx) {
@@ -1351,6 +1542,7 @@ try {
   assert.match(response.headers()["content-security-policy"], /media-src 'none'/)
   await checkLibrary()
   await checkDirectorySync()
+  await checkOpenFolderPaths()
   await checkLibraryGestures()
   await p.evaluate(() => localStorage.clear())
   await p.goto("about:blank")
@@ -1498,6 +1690,7 @@ try {
   const saved = (await data()).document.view
   assert.equal(saved.position.rotation, 90)
   await shot("rotated")
+  await checkReaderReload()
   console.log("manual: native text, explicit message reference, mark, zoom, rotation, resize")
   await checkMarkup()
   const markdown = await docId()
@@ -1995,6 +2188,19 @@ try {
   await wait('.docname:has-text("reading.md")')
   assert.match(await p.innerText(".panelhead .badge"), /fixture · high/)
   console.log("Codex library: scoped search, actual Python result, plot zoom, downloads, evidence")
+  const editOriginalId = await docId()
+  await send("TEST_EDIT_COPY この文書を修正")
+  const revisionCard = select('.answer .created-book')
+  await revisionCard.waitFor()
+  const revisionHref = await revisionCard.locator("a").getAttribute("href")
+  const revisionResponse = await p.request.get(url + revisionHref)
+  assert.match(await revisionResponse.text(), /file-revised/)
+  assert.match(await (await p.request.get(url + "/api/docs/" + editOriginalId + "/download")).text(), /file-preview/)
+  await revisionCard.locator("button").click()
+  await p.waitForFunction((id) => localStorage.getItem("folio-last") !== id, editOriginalId)
+  await rendered(1)
+  assert.notEqual(await docId(), editOriginalId)
+  console.log("Codex workspace: open and download a revised copy without changing the upload")
   assert.deepEqual(errors, [])
   console.log("PASS")
 } catch (e) {

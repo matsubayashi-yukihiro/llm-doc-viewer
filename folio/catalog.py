@@ -136,7 +136,9 @@ def lookup(ids: list[str]):
         return [
             st.describe(row)
             for row in con.execute(
-                f"SELECT {COLUMNS} FROM documents WHERE id IN (SELECT value FROM json_each(?))",
+                f"""SELECT {COLUMNS}, archived FROM documents
+                    LEFT JOIN sync_archive ON doc=id
+                    WHERE id IN (SELECT value FROM json_each(?))""",
                 (st.encode(ids),),
             )
         ]

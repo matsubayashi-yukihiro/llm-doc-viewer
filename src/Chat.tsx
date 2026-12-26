@@ -56,7 +56,8 @@ import {
 } from "./ChatProgress"
 import { Calculations, calculationNote } from "./Calculations"
 import { Coverage, pageRanges, SectionPicker } from "./Reading"
-import type { Activity } from "./DocumentTabs"
+import type { Activity, OpenDocument } from "./DocumentTabs"
+import { WorkspaceFiles, workspaceNote } from "./WorkspaceFiles"
 import { BranchTabs, branchSelection, focusBranch, useBranchFeed } from "./ChatBranches"
 
 type Input = {
@@ -73,6 +74,7 @@ const originIcons = { doc: BookOpen, page: FileText, text: Quote, rect: Scan }
 export type Draft = { id: number; origin: Origin; prompt: string; selection?: Origin }
 type Props = ModelControls & {
   data: Data
+  open: OpenDocument
   page: number
   thread?: Thread
   draft?: Draft
@@ -157,6 +159,18 @@ function PlanDialog({
               : "以下の質問と資料を使用します。外部には送信しません。"}
         </p>
         {plan.provider === "codex" && <small>{calculationNote}</small>}
+        {plan.workspace ? (
+          <>
+            <h4>ファイル操作</h4>
+            <small>{workspaceNote}</small>
+            {plan.workspace.roots.map((root) => <div className="endpoint" key={root}>{root}</div>)}
+            {plan.workspace.links[id]?.length
+              ? plan.workspace.links[id].map((f) => (
+                <small key={f.path + "/" + f.relative}>原本　{f.path}/{f.relative}</small>
+              ))
+              : <small>この文書の編集結果は別の文書として保存します。</small>}
+          </>
+        ) : plan.provider === "codex" && <small>範囲を限定しているため、ファイル操作は無効です。</small>}
         <h4>今回の質問</h4>
         <div>{plan.q}</div>
         <h4>
@@ -265,6 +279,7 @@ function SourceDetails({ id, source: s }: { id: string; source: Source }) {
 
 export function Chat({
   data,
+  open,
   page,
   thread,
   draft,
@@ -596,6 +611,7 @@ export function Chat({
             </div>
             <AnswerBody id={id} text={m.text} trace={m.trace} toSource={toSource} onContextMenu={onContextMenu} />
             <Calculations runs={m.trace.calculations} />
+            <WorkspaceFiles work={m.trace.work} open={open} />
             {actions}
           </div>
         )}
@@ -822,7 +838,7 @@ export function Chat({
               id="question"
               rows={1}
               aria-label="質問を入力"
-              placeholder="質問を入力…"
+              placeholder={fileReader && canTarget ? "質問やファイルの修正を依頼…" : "質問を入力…"}
               value={inputText}
               disabled={!!pending}
               onChange={(e) => patch({ text: e.target.value })}

@@ -47,6 +47,7 @@ import { DirectoryDialog, progress, syncNow, useDirectories } from "./DirectoryI
 
 const pageSize = 50
 const dragType = "application/x-folio-document"
+const folderDepthKey = "folio-folder-depth"
 type Entry = Library["docs"][number]
 type Common = {
   library: Library
@@ -249,6 +250,7 @@ export function QuickOpen({
 
 type Props = Common & ModelControls & {
   active: boolean
+  openTabs: { id: string; folderIds: string[] }[]
   folder: string
   setFolder: (folder: string) => void
   reload: () => Promise<Library>
@@ -373,23 +375,33 @@ function MoveDialog({
   )
 }
 
+function folderDepth(value: string | null): number | "all" {
+  const depth = Number(value)
+  return Number.isSafeInteger(depth) && depth > 0 ? depth : "all"
+}
+
 function folderIndex(library: Library) {
-  const tree = new Map<string | null, Directory[]>()
-  const byId = new Map<string, Directory>()
+  type Node = Directory & { level: number }
+  const tree = new Map<string | null, Node[]>()
+  const byId = new Map<string, Node>()
+  let maxLevel = 0
   let unfiled = library.count
+  // Parents precede descendants in path order. Top-level folders are level 1.
   for (const f of library.folders) {
-    const folder = { ...f }
+    const level = f.parent ? byId.get(f.parent)!.level + 1 : 1
+    const folder = { ...f, level }
+    maxLevel = Math.max(maxLevel, level)
     const siblings = tree.get(f.parent) ?? []
     siblings.push(folder)
     tree.set(f.parent, siblings)
     byId.set(f.id, folder)
     unfiled -= f.count
   }
-  // Parents precede descendants in path order. Folder listings include descendants.
+  // Folder listings include descendants.
   for (const f of Array.from(byId.values()).reverse()) {
     if (f.parent) byId.get(f.parent)!.count += f.count
   }
-  return { tree, byId, unfiled }
+  return { tree, byId, unfiled, maxLevel }
 }
 
 export function LibraryManager(props: Props) {
@@ -409,7 +421,28 @@ export function LibraryManager(props: Props) {
     reload,
   } = props
   const { scope, result, error, filters, pager, reset, page } = useListing(library, folder, active)
-  const { tree, byId, unfiled } = useMemo(() => folderIndex(library), [library])
+  const { tree, byId, unfiled, maxLevel } = useMemo(() => folderIndex(library), [library])
+  const openIds = new Set<string>()
+  const openPaths = new Map<string, "direct" | "ancestor">()
+  for (const { id, folderIds: [direct, ...parents] } of props.openTabs) {
+    openIds.add(id)
+    if (direct === undefined) continue
+    openPaths.set(direct, "direct")
+    for (const parent of parents) {
+      if (openPaths.has(parent)) break
+      openPaths.set(parent, "ancestor")
+    }
+  }
+  function tabPath(id: string) {
+    const kind = openPaths.get(id)
+    if (!kind) return
+    return {
+      "data-tab-path": kind,
+      "aria-description": kind === "direct"
+        ? "タブで開いている文書があります"
+        : "下位フォルダにタブで開いている文書があります",
+    }
+  }
   const current = byId.get(folder)
   const archived = folder === "archive"
   const title =
@@ -433,7 +466,11 @@ export function LibraryManager(props: Props) {
     directories.tasks.filter((t) => t.mode !== "once").map((t) => [t.folder, t]),
   )
   const source = synced.get(folder)
-  const [collapsed, setCollapsed] = useState(new Set<string>())
+  const [depth, setDepth] = useState(() => folderDepth(localStorage.getItem(folderDepthKey)))
+  const [overrides, setOverrides] = useState(new Map<string, boolean>())
+  // Allow setting a depth before import and keep a deeper choice after deleting folders.
+  const levels = Array.from({ length: Math.max(5, maxLevel) }, (_, i) => i + 1)
+  if (depth !== "all" && depth > levels.length) levels.push(depth)
   const [drawer, setDrawer] = useState(false)
   const [chat, setChat] = useState(false)
   const [drag, setDrag] = useState<string>()
@@ -487,10 +524,17 @@ export function LibraryManager(props: Props) {
     if (folder && folder !== "all" && !current && !(archived && library.archive)) choose("all")
   }, [library, folder])
   async function changed(id: string) {
-    await reload()
+    const { folders } = await reload()
     setModal(undefined)
     choose(id)
-    setCollapsed(new Set())
+    // Reveal the destination without opening unrelated branches.
+    const parents = new Map(folders.map((f) => [f.id, f.parent]))
+    setOverrides((previous) => {
+      const next = new Map(previous)
+      for (let parent = parents.get(id); parent; parent = parents.get(parent))
+        next.set(parent, true)
+      return next
+    })
   }
   async function removeFolder() {
     if (!current || !confirm("空のフォルダ「" + current.name + "」を削除しますか？")) return
@@ -537,15 +581,21 @@ export function LibraryManager(props: Props) {
       },
     }
   }
-  function branch(parent: string | null, depth = 0): React.ReactNode {
+  function collapseAll() {
+    // Include hidden branches so opening a parent reveals just its children.
+    const collapsed = new Map<string, boolean>()
+    for (const id of tree.keys()) if (id !== null) collapsed.set(id, false)
+    setOverrides(collapsed)
+  }
+  function branch(parent: string | null): React.ReactNode {
     return tree.get(parent)?.map((f) => {
       const expandable = tree.has(f.id)
-      const expanded = !collapsed.has(f.id)
+      const expanded = overrides.get(f.id) ?? (depth === "all" || f.level < depth)
       return (
         <li key={f.id}>
           <div
             className="folder-row"
-            style={{ paddingLeft: Math.min(depth, 5) * 13 }}
+            style={{ paddingLeft: Math.min(f.level - 1, 5) * 13 }}
             data-active={folder === f.id}
             {...target(f.id)}
           >
@@ -554,12 +604,7 @@ export function LibraryManager(props: Props) {
                 className="tree-arrow"
                 aria-expanded={expanded}
                 title={expanded ? "折りたたむ" : "展開する"}
-                onClick={() => {
-                  const next = new Set(collapsed)
-                  if (expanded) next.add(f.id)
-                  else next.delete(f.id)
-                  setCollapsed(next)
-                }}
+                onClick={() => setOverrides(new Map(overrides).set(f.id, !expanded))}
               >
                 {expanded ? <ChevronDown /> : <ChevronRight />}
               </button>
@@ -567,6 +612,7 @@ export function LibraryManager(props: Props) {
             <button
               className="folder-name"
               title={f.path}
+              {...tabPath(f.id)}
               aria-current={folder === f.id ? "location" : undefined}
               onClick={() => choose(f.id)}
             >
@@ -575,7 +621,7 @@ export function LibraryManager(props: Props) {
               <small>{f.count}</small>
             </button>
           </div>
-          {expandable && expanded && <ul>{branch(f.id, depth + 1)}</ul>}
+          {expandable && expanded && <ul>{branch(f.id)}</ul>}
         </li>
       )
     })
@@ -632,6 +678,7 @@ export function LibraryManager(props: Props) {
             </button>
             <button
               className="folder-name"
+              {...tabPath("")}
               aria-current={folder === "" ? "location" : undefined}
               onClick={() => choose("")}
               {...target("")}
@@ -642,6 +689,7 @@ export function LibraryManager(props: Props) {
             {library.archive > 0 && (
               <button
                 className="folder-name"
+                {...tabPath("archive")}
                 aria-current={archived ? "location" : undefined}
                 onClick={() => choose("archive")}
               >
@@ -651,8 +699,36 @@ export function LibraryManager(props: Props) {
             )}
             <div className="folder-heading sub">
               フォルダ
+              <button
+                type="button"
+                className="collapse-folders"
+                title="すべてのフォルダを折りたたむ"
+                disabled={maxLevel < 2}
+                onClick={collapseAll}
+              >
+                全部たたむ
+              </button>
               <Icon name={Plus} title="フォルダを作成" action={() => setModal("create")} />
             </div>
+            <label className="folder-depth">
+              初期表示
+              <select
+                aria-label="フォルダの初期表示階層"
+                value={depth}
+                onChange={(e) => {
+                  setDepth(folderDepth(e.target.value))
+                  setOverrides(new Map())
+                  localStorage.setItem(folderDepthKey, e.target.value)
+                }}
+              >
+                <option value="all">全階層</option>
+                {levels.map((level) => (
+                  <option key={level} value={level}>
+                    {level === 1 ? "最上位のみ" : level + "階層まで"}
+                  </option>
+                ))}
+              </select>
+            </label>
             <div className="folder-tree">
               <ul>{branch(null)}</ul>
               {!library.folders.length && <p>フォルダを作成して、文書をまとめられます。</p>}
@@ -812,6 +888,7 @@ export function LibraryManager(props: Props) {
               ) : (
                 result.docs.map((d) => {
                   const on = included(d.id)
+                  const inTab = openIds.has(d.id)
                   const path = d.archived
                     ? new Date(d.archived * 1000).toLocaleString("ja-JP") + "　" + d.location
                     : d.folder
@@ -822,6 +899,7 @@ export function LibraryManager(props: Props) {
                       className="catalog-file"
                       key={d.id}
                       data-selected={on}
+                      data-open-tab={inTab || undefined}
                       draggable={!stale}
                       onDragStart={(e) => {
                         e.dataTransfer.setData(dragType, d.id)
@@ -842,6 +920,7 @@ export function LibraryManager(props: Props) {
                       />
                       <button
                         className="catalog-open"
+                        aria-description={inTab ? "タブで開いています" : undefined}
                         {...fileClicks((focus) => open(d, focus))}
                         title={d.name + "　" + path + "\nホイールクリックで背面のタブに開く"}
                       >

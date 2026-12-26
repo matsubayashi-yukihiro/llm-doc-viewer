@@ -8,6 +8,7 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -16,11 +17,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import APP_NAME, catalog, codex, directories, library_chat, llm, naming
+from . import APP_NAME, catalog, codex, directories, library_chat, llm, markdown_images, markup, naming
 from . import storage as st
 from .calculations import save_plots
 from .context import Question, freeze, lineage, plan, resolve
 from .storage import db, document, encode, one
+from .workspace import Workspace, access
 
 
 def uid():
@@ -138,13 +140,39 @@ def codex_models():
     return options
 
 
+@app.post("/api/import/markdown-images")
+def image_paths(file: UploadFile = File(...), directory: str = Form("")):
+    """Let the picker attach only referenced files from the user's selection."""
+    try:
+        html, _ = markup.markdown_content(file.file.read())
+    except ValueError as exc:
+        raise HTTPException(422, "空の文書か、UTF-8でないMarkdownです。") from exc
+    refs = markdown_images.References(html, Path(directory))
+    return sorted({str(path) for path in refs.paths.values()})
+
+
 @app.post("/api/import")
-def upload(file: UploadFile = File(...), folder: str = Form(""), directory: str = Form("")):
+def upload(
+    file: UploadFile = File(...),
+    folder: str = Form(""),
+    directory: str = Form(""),
+    images: list[UploadFile] | None = File(None),
+):
+    selected = {image.filename: image.file for image in images or []}
+
+    def read_image(path, limit):
+        image = selected.get(str(path))
+        if image:
+            image.seek(0)
+            return image.read(limit + 1)
+
     d = st.import_document(
         file.file,
         file.filename or "document.pdf",
         destination=folder or None,
         subfolders=catalog.parts(directory) if directory else (),
+        read_image=read_image if selected else None,
+        image_parent=Path(directory),
     )
     app.state.jobs.put(d["id"])
     return d
@@ -175,6 +203,7 @@ def read(doc: str):
         d = document(con, doc)
         return dict(
             document=d,
+            sync=directories.file_link(con, doc),
             threads=st.threads(con, doc),
             progress=st.progress(con, doc),
             memory=memory_rows(con, d["project"]),
@@ -413,6 +442,8 @@ def ask(doc: str, req: Question, request: Request):
                 "参照内容が変わったか、確認期限が切れました。送信内容をもう一度確認してください。",
             )
     # Check the preview before opening the stream so conflicts still return HTTP 409.
+    if "workspace" in body:
+        body["_workspace"] = Workspace(body["workspace"], [doc], app.state.directories)
     if req.mode == "live" and request.headers.get("accept") == "application/x-ndjson":
         return answer_stream(
             lambda emit: llm.complete(body, emit),
@@ -424,6 +455,11 @@ def ask(doc: str, req: Question, request: Request):
 @app.post("/api/library/ask")
 def ask_library(req: library_chat.Question, request: Request):
     prepared = library_chat.prepare(req)
+    body, files, _ = prepared
+    if body["provider"] == "codex" and req.task in ("auto", "review", "search"):
+        ids = [d["id"] for d in files]
+        with db() as con:
+            body["_workspace"] = Workspace(access(con, ids), ids, app.state.directories)
 
     def run(emit):
         return library_chat.run(req, prepared, emit)

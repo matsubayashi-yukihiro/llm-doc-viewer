@@ -415,6 +415,7 @@ svg {
   .document-label .sending,
   .branch-tab .sending,
   .waiting .sending,
+  #reload:disabled .lucide,
   .rename-ai .sending {
     animation: turning 1s linear infinite;
   }
@@ -2469,7 +2470,7 @@ button.waiting {
   max-height: 30%;
   overflow: auto;
 }
-@container (max-width:680px) {
+@container (max-width:710px) {
   .tools {
     padding: 0 7px;
   }
@@ -2502,13 +2503,28 @@ button.waiting {
     margin-right: 1px;
   }
 }
-@container (max-width:394px) {
+@container (max-width:430px) {
   .tools {
-    overflow: auto;
+    gap: 0;
+    padding: 0 5px;
   }
   #smaller,
   #bigger {
     display: none;
+  }
+}
+@container (max-width:365px) {
+  .tools {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    height: auto;
+    padding-block: 3px;
+  }
+  .tools .group {
+    justify-content: center;
+  }
+  .tools .icon {
+    width: 32px;
   }
 }
 @media (max-width: 860px) {
@@ -2566,7 +2582,7 @@ button.waiting {
   color: var(--accent);
   padding: 1px 6px;
 }
-@container (min-width:550px) and (max-width:680px) {
+@container (min-width:600px) and (max-width:710px) {
   #rect span {
     display: inline;
   }

@@ -42,7 +42,7 @@ export type Folder = {
   count: number
 }
 export type Library = {
-  docs: (Omit<Doc, "view"> & { archived?: number; location?: string })[]
+  docs: (Omit<Doc, "view"> & { archived?: number | null; location?: string })[]
   projects: string[]
   config: Config
   folders: Folder[]
@@ -92,7 +92,15 @@ export class SectionChoice extends Error {
   }
 }
 export type Calculation = { code: string; output: string; ok: boolean; plots: string[] }
+export type Work = {
+  roots: string[]
+  commands: number
+  patches: number
+  files: FileInfo[]
+  warnings: string[]
+}
 export type Trace = {
+  work?: Work
   calculations?: Calculation[]
   sources?: Source[]
   refs?: string[]
@@ -133,7 +141,13 @@ export type Thread = {
   active: string
 }
 export type Progress = { indexed: number; noText: number[]; ready: boolean }
-export type Data = { document: Doc; threads: Thread[]; progress: Progress; memory: Memory[] }
+export type Data = {
+  document: Doc
+  sync?: { source: string; relative: string } | null
+  threads: Thread[]
+  progress: Progress
+  memory: Memory[]
+}
 export type Scope = "all" | "search" | "page" | "selection"
 export type Ask = {
   confirm?: string
@@ -152,6 +166,7 @@ export type Ask = {
   omit: string[]
 }
 export type Plan = {
+  workspace?: { roots: string[]; links: Record<string, { path: string; relative: string }[]> }
   confirm: string
   vision?: boolean
   provider: Config["provider"] | "mock"
@@ -204,6 +219,11 @@ export function ancestors(t: Thread, tip: string) {
   }
   return path.reverse()
 }
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+  }
+}
 async function request(
   path: string,
   body?: unknown,
@@ -234,7 +254,10 @@ async function request(
       .then((v) => v.detail)
       .catch(() => null)
     if (Array.isArray(detail?.sections)) throw new SectionChoice(detail.message, detail.sections)
-    throw Error(typeof detail === "string" ? detail : "処理に失敗しました（" + r.status + "）")
+    throw new ApiError(
+      r.status,
+      typeof detail === "string" ? detail : "処理に失敗しました（" + r.status + "）",
+    )
   }
   return r
 }

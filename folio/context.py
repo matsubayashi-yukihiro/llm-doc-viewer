@@ -8,7 +8,7 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import sections
+from . import sections, workspace
 from . import storage as store
 from .batches import MAX_IMAGES, cost, partition, ranges, supplement
 from .storage import one
@@ -417,6 +417,8 @@ def plan(con, doc, req, config, previewed=None):
         memory=memory,
     )
     # Freeze only evidence, not conversation membership, settings or memory.
+    if use_codex and req.scope in ("search", "all"):
+        body["workspace"] = workspace.access(con, [doc])
     if previewed is not None:
         return {**body, **previewed}
     evidence = retrieve(

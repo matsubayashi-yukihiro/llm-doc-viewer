@@ -3,7 +3,8 @@
 import { readFileSync } from "node:fs"
 import { launchChromium } from "./chromium.mjs"
 
-const html = readFileSync(0, "utf8")
+const input = readFileSync(0, "utf8")
+const { html, images } = process.argv[3] === "--markdown" ? JSON.parse(input) : { html: input }
 const latinModern = readFileSync(
   new URL("../assets/fonts/lm-math/latinmodern-math.otf", import.meta.url),
   "base64",
@@ -72,7 +73,7 @@ try {
     `
   // These operations run through the automation channel, while scripts from
   // the imported page remain disabled.
-  const valid = await page.evaluate(async (css) => {
+  const valid = await page.evaluate(async ({ css, images }) => {
     const style = document.createElement("style")
     style.textContent = css
     document.head.append(style)
@@ -82,12 +83,16 @@ try {
       if (!cell.childElementCount && /^\S{1,7}[⁰¹²³⁴⁵⁶⁷⁸⁹]$/u.test(cell.textContent.trim()))
         cell.style.whiteSpace = "nowrap"
     }
-    for (const el of document.querySelectorAll("img")) {
-      if (!/^data:image\//i.test(el.getAttribute("src") || "")) {
+    for (const el of Array.from(document.images)) {
+      const src = el.getAttribute("src")
+      if (images && Object.hasOwn(images, src)) {
+        el.removeAttribute("srcset")
+        el.src = images[src]
+      } else if (!/^data:image\//i.test(src || "")) {
         el.replaceWith(el.alt ? "〔" + el.alt + "〕" : "")
-      } else {
-        el.loading = "eager"
+        continue
       }
+      el.loading = "eager"
     }
     for (const el of document.querySelectorAll("a, area")) {
       const href = el.getAttribute("href") || ""
@@ -133,7 +138,7 @@ try {
       }
     }
     return true
-  }, css)
+  }, { css, images })
   if (valid && markdown) await page.evaluate(markdown.fitMarkdownMath)
   if (!valid) process.exitCode = 3
   else if (process.argv[3] === "--read") {

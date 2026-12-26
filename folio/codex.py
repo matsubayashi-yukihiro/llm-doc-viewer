@@ -5,10 +5,11 @@ import json
 import os
 import shutil
 import tempfile
+from collections import deque
 
 from fastapi import HTTPException
 
-from . import APP_NAME
+from . import APP_NAME, workspace
 from .storage import encode
 
 DESTINATION = "Codex App Server → OpenAI"
@@ -22,6 +23,9 @@ TOOL_STATUS = {
     "search_files": "文書名とフォルダを検索しています…",
     "search_content": "本文の索引を検索しています…",
     "run_python": "隔離環境で Python を実行しています…",
+    "workspace_file": "編集するファイルを確認しています…",
+    "workspace_shell": "作業フォルダでコマンドを実行しています…",
+    "workspace_patch": "ファイルに変更を適用しています…",
     "search_document": "文書内を検索しています…",
     "read_pages": "本文を読んでいます…",
     "read_section": "指定の節を読んでいます…",
@@ -66,22 +70,59 @@ def answer_text(replies):
 
 
 class Session:
-    """Sequential JSON-RPC. Only document tools on the active turn are allowed."""
+    """Dispatch only tools belonging to this thread and active turn."""
 
-    def __init__(self, process):
+    def __init__(self, process, work=None):
         self.process = process
         self.sequence = 0
+        self.work = work
+        self.pending = deque()
+        self.emit = None
 
     async def send(self, message):
         self.process.stdin.write((encode(message) + "\n").encode())
         await self.process.stdin.drain()
 
+    async def receive(self):
+        line = await self.process.stdout.readline()
+        if not line:
+            raise HTTPException(502, FAILED)
+        return json.loads(line)
+
+    async def execute(self, params):
+        # While a dynamic call is outstanding the server may send other
+        # notifications and parallel tool calls. Keep them in wire order.
+        self.sequence += 1
+        process = f"workspace-{self.sequence}"
+        params = {**params, "processId": process}
+        await self.send({"id": self.sequence, "method": "command/exec", "params": params})
+        start = asyncio.get_running_loop().time()
+        try:
+            while True:
+                try:
+                    msg = await asyncio.wait_for(self.receive(), 1)
+                except TimeoutError:
+                    # The streaming callback also signals a stopped request.
+                    if self.emit:
+                        elapsed = int(asyncio.get_running_loop().time() - start)
+                        self.emit("status", f"コマンドを実行しています…（{elapsed}秒）")
+                    continue
+                if msg.get("id") == self.sequence and "method" not in msg:
+                    if "error" in msg:
+                        return {"exitCode": -1, "stderr": "隔離したコマンドを実行できませんでした。"}
+                    return msg["result"]
+                self.pending.append(msg)
+        except asyncio.CancelledError:
+            self.sequence += 1
+            await self.send({
+                "id": self.sequence, "method": "command/exec/terminate",
+                "params": {"processId": process},
+            })
+            raise
+
     async def read(self, tools=None, thread_id=None, turn_id=None, emit=None):
         while True:
-            line = await self.process.stdout.readline()
-            if not line:
-                raise HTTPException(502, FAILED)
-            message = json.loads(line)
+            message = self.pending.popleft() if self.pending else await self.receive()
             if "id" not in message or "method" not in message:
                 return message
             params = message.get("params", {})
@@ -94,7 +135,11 @@ class Session:
             ):
                 if emit and params.get("tool") in TOOL_STATUS:
                     emit("status", TOOL_STATUS[params["tool"]])
-                result = tools.call(params.get("tool"), params.get("arguments"))
+                name, args = params.get("tool"), params.get("arguments")
+                if self.work and name in workspace.NAMES:
+                    result = await self.work.call(name, args, tools, self.execute)
+                else:
+                    result = tools.call(name, args)
                 await self.send({"id": message["id"], "result": result})
                 continue
             await self.send(
@@ -206,18 +251,9 @@ class Session:
             if not cursor:
                 return models
 
-    async def run(self, model, effort, instructions, inputs, tools, emit=None):
-        # Recheck in the signed-in session before handing it any document content.
-        selected = next((m for m in await self.models() if m["model"] == model), None)
-        if not selected or effort not in selected["efforts"]:
-            raise HTTPException(
-                422, "Codex の設定で利用できるモデルとエフォートを選び直してください。"
-            )
-        if not selected["vision"] and (
-            any(x["type"] == "image" for x in inputs) or (tools and tools.vision)
-        ):
-            raise HTTPException(422, "画像を送信するには画像対応のモデルを選んでください。")
-        # The viewer owns the branch history. Never resume a Codex thread or expose a workspace.
+    async def start(self, model, effort, instructions, tools):
+        # Don't inherit built-in tools, project hooks, MCP, or the user's
+        # pre-approved command rules. Workspace tools use command/exec directly.
         started = await self.request(
             "thread/start",
             {
@@ -227,7 +263,7 @@ class Session:
                 "isolatedDynamicTools": True,
                 "environments": [],
                 "approvalPolicy": "never",
-                "sandbox": "read-only",
+                **({"permissions": self.work.profile} if self.work else {"sandbox": "read-only"}),
                 "config": {
                     "model_reasoning_effort": effort,
                     "web_search": "disabled",
@@ -247,14 +283,31 @@ class Session:
         if (
             not started["thread"]["ephemeral"]
             or started["modelProvider"] != "openai"
-            or started["sandbox"]["type"] != "readOnly"
+            or (not self.work and started["sandbox"]["type"] != "readOnly")
             or started.get("instructionSources")
         ):
             raise HTTPException(
                 502, "Codex の一時スレッドを分離できなかったため、送信を中止しました。"
             )
+        if self.work:
+            self.work.check(started)
         if started["model"] != model or started.get("reasoningEffort") not in (None, effort):
             raise HTTPException(409, "指定したモデルとエフォートを適用できず、送信を中止しました。")
+        return started
+
+    async def run(self, model, effort, instructions, inputs, tools, emit=None):
+        self.emit = emit
+        # Recheck in the signed-in session before handing it any document content.
+        selected = next((m for m in await self.models() if m["model"] == model), None)
+        if not selected or effort not in selected["efforts"]:
+            raise HTTPException(
+                422, "Codex の設定で利用できるモデルとエフォートを選び直してください。"
+            )
+        if not selected["vision"] and (
+            any(x["type"] == "image" for x in inputs) or (tools and tools.vision)
+        ):
+            raise HTTPException(422, "画像を送信するには画像対応のモデルを選んでください。")
+        started = await self.start(model, effort, instructions, tools)
         thread_id = started["thread"]["id"]
         # A tool-free answer to a file lookup can be a guess based only on
         # the outline or history. Allow one correction in the same thread.
@@ -277,7 +330,7 @@ class Session:
         raise HTTPException(502, "Codex が原文を確認できなかったため、回答は保存しませんでした。")
 
 
-async def run(exe, action, args, timeout):
+async def run(exe, action, args, timeout, work):
     with tempfile.TemporaryDirectory(prefix="folio-codex-") as folder:
         process = await asyncio.create_subprocess_exec(
             exe,
@@ -290,6 +343,7 @@ async def run(exe, action, args, timeout):
             "notify=[]",
             "-c",
             "tui.notifications=false",
+            *(work.cli(folder, exe) if work else []),
             cwd=folder,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -299,9 +353,9 @@ async def run(exe, action, args, timeout):
         )
         try:
             async with asyncio.timeout(timeout):
-                session = Session(process)
+                session = Session(process, work)
                 await session.initialize()
-                return await action(session, *args)
+                result = await action(session, *args)
         finally:
             process.stdin.close()
             try:
@@ -310,14 +364,17 @@ async def run(exe, action, args, timeout):
                 if process.returncode is None:
                     process.kill()
                 await process.wait()
+        if work:
+            work.finish()
+        return result
 
 
-def call(action, *args, timeout):
+def call(action, *args, timeout, work=None):
     exe = executable()
     if not exe:
         raise HTTPException(422, MISSING)
     try:
-        return asyncio.run(run(exe, action, args, timeout))
+        return asyncio.run(run(exe, action, args, timeout, work))
     except TimeoutError:
         raise HTTPException(504, "Codex の応答がタイムアウトしました。") from None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -329,4 +386,7 @@ def models():
 
 
 def complete(model, effort, instructions, inputs, tools=None, emit=None):
-    return call(Session.run, model, effort, instructions, inputs, tools, emit, timeout=TIMEOUT)
+    return call(
+        Session.run, model, effort, instructions, inputs, tools, emit,
+        timeout=TIMEOUT, work=getattr(tools, "workspace", None),
+    )

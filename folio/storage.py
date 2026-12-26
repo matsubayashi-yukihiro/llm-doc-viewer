@@ -14,13 +14,13 @@ import threading
 import time
 import uuid
 import weakref
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pymupdf as pdf
 from fastapi import HTTPException
 
-from . import APP_NAME, markup, sections
+from . import APP_NAME, markdown_images, markup, sections
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path(os.environ.get("FOLIO_HOME", ROOT / ".folio")).resolve()
@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS layouts(
  PRIMARY KEY(doc,p));
 CREATE TABLE IF NOT EXISTS outlines(
  doc TEXT PRIMARY KEY REFERENCES documents, items TEXT, structured INTEGER);
+CREATE TABLE IF NOT EXISTS markdown_images(
+ doc TEXT PRIMARY KEY REFERENCES documents, fingerprint TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS threads(
  id TEXT PRIMARY KEY, doc TEXT REFERENCES documents, origin TEXT NOT NULL,
  title TEXT NOT NULL, active TEXT, updated REAL NOT NULL);
@@ -78,6 +80,10 @@ CREATE TABLE IF NOT EXISTS sync_files(
  stamp TEXT NOT NULL, doc TEXT NOT NULL REFERENCES documents, placed TEXT,
  PRIMARY KEY(source,relative));
 CREATE INDEX IF NOT EXISTS by_sync_document ON sync_files(doc);
+CREATE TABLE IF NOT EXISTS sync_images(
+ source TEXT NOT NULL, relative TEXT NOT NULL, manifest TEXT NOT NULL,
+ PRIMARY KEY(source,relative),
+ FOREIGN KEY(source,relative) REFERENCES sync_files(source,relative) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS sync_archive(
  doc TEXT PRIMARY KEY REFERENCES documents, location TEXT NOT NULL, archived REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS library_threads(id TEXT PRIMARY KEY, title TEXT, updated REAL);
@@ -203,7 +209,7 @@ def original_path(doc, kind):
     return path(doc).with_suffix({"pdf": ".pdf", "markdown": ".md", "html": ".html"}[kind])
 
 
-def prepare_pages(source, kind, folder, *, markdown=None):
+def prepare_pages(source, kind, folder, *, markdown=None, images=None, fixed=None):
     if kind == "pdf":
         try:
             with PDF_LOCK, pdf.open(source) as file:
@@ -220,16 +226,22 @@ def prepare_pages(source, kind, folder, *, markdown=None):
         total = None
         if kind == "html":
             markup.render_html(source, pages)
+        elif fixed:
+            old, tags, protected = fixed
+            figures = Path(folder) / "figures.pdf"
+            markup.chromium(markdown_images.gallery(images), figures, None)
+            with PDF_LOCK:
+                total = markdown_images.restore(old, pages, figures, tags, images, protected.copy())
         else:
             html, has_math = markdown or markup.markdown_html(source)
-            if not has_math:
+            if not has_math and "<img" not in html.lower():
                 try:
                     with PDF_LOCK:
                         total = markup.render_markdown(html, pages, STORY_CREATOR)
                 except markup.PaginationError:
                     pass  # Story can repeat the same table rows at a page break.
             if total is None:
-                markup.print_markdown(html, pages)
+                markup.print_markdown(html, pages, images)
         if total is None:
             with PDF_LOCK, pdf.open(pages) as file:
                 total = file.page_count
@@ -331,42 +343,80 @@ def _reflow(doc, kind, old_toc, preserve_offset, *, markdown=None):
     target = path(doc)
     with tempfile.TemporaryDirectory(dir=HOME) as folder:
         pages, total = prepare_pages(source, kind, folder, markdown=markdown)
-        with PDF_LOCK, pdf.open(pages) as new:
-            headings = {}
-            for _, title, page, dest in new.get_toc(simple=False):
-                if page > 0 and dest.get("to"):
-                    bounds = new[page - 1].rect
-                    headings[title] = (page, bounds.width / 2, bounds.height - dest["to"].y)
+        headings = _headings(pages)
         with db(True) as con:
             # A thread's page numbers and boxes must stay attached to the
             # exact original layout. Never silently move those anchors.
             if con.execute("SELECT 1 FROM threads WHERE doc=?", (doc,)).fetchone():
                 return False
-            view = document(con, doc)["view"]
-            # For a font change, retain the offset within the section.
-            # Older Story layouts need to restart at the heading itself.
-            position = view.pop("position", None)
-            if isinstance(position, dict) and isinstance(position.get("page"), int):
-                for _, title, page in reversed(old_toc):
-                    if page <= position["page"] and title in headings:
-                        number, x, y = headings[title]
-                        if preserve_offset:
-                            position["page"] += number - page
-                        else:
-                            position.update(page=number, x=x, y=y)
-                            view["position"] = position
-                        break
-                if preserve_offset:
-                    position["page"] = max(1, min(position["page"], total))
-                    view["position"] = position
-            con.execute(
-                "UPDATE documents SET total=?,view=? WHERE id=?", (total, encode(view), doc)
-            )
-            con.execute("DELETE FROM pages WHERE doc=?", (doc,))
-            con.execute("DELETE FROM layouts WHERE doc=?", (doc,))
-            con.execute("DELETE FROM outlines WHERE doc=?", (doc,))
+            _update_view(con, doc, total, old_toc, headings, preserve_offset)
+            _clear_index(con, doc)
             pages.replace(target)
     return True
+
+
+def _headings(pages):
+    with PDF_LOCK, pdf.open(pages) as new:
+        headings = {}
+        for _, title, page, dest in new.get_toc(simple=False):
+            if page > 0 and dest.get("to"):
+                bounds = new[page - 1].rect
+                headings[title] = (page, bounds.width / 2, bounds.height - dest["to"].y)
+    return headings
+
+
+def _update_view(con, doc, total, old_toc, headings, preserve_offset):
+    view = document(con, doc)["view"]
+    # For a font change, retain the offset within the section.
+    # Older Story layouts need to restart at the heading itself.
+    position = view.pop("position", None)
+    if isinstance(position, dict) and isinstance(position.get("page"), int):
+        for _, title, page in reversed(old_toc):
+            if page <= position["page"] and title in headings:
+                number, x, y = headings[title]
+                if preserve_offset:
+                    position["page"] += number - page
+                else:
+                    position.update(page=number, x=x, y=y)
+                    view["position"] = position
+                break
+        if preserve_offset:
+            position["page"] = max(1, min(position["page"], total))
+            view["position"] = position
+    con.execute("UPDATE documents SET total=?,view=? WHERE id=?", (total, encode(view), doc))
+
+
+def _clear_index(con, doc):
+    con.execute("DELETE FROM pages WHERE doc=?", (doc,))
+    con.execute("DELETE FROM layouts WHERE doc=?", (doc,))
+    con.execute("DELETE FROM outlines WHERE doc=?", (doc,))
+
+
+def _anchors(con, doc):
+    """Lowest protected PDF coordinate (from the bottom) per page of an annotated note."""
+    origins = con.execute("SELECT origin FROM threads WHERE doc=?", (doc,)).fetchall()
+    if not origins:
+        return None
+    protected = {}
+    position = document(con, doc)["view"].get("position")
+    if position:
+        protected[position.get("page")] = position.get("y", 0)
+
+    def protect(source):
+        for box in source.get("boxes", []):
+            p, y = box["p"], box["box"][1]
+            protected[p] = min(y, protected.get(p, y))
+
+    for row in origins:
+        protect(json.loads(row[0]))
+    for row in con.execute(
+        "SELECT trace FROM messages JOIN threads ON thread=threads.id WHERE doc=?", (doc,)
+    ):
+        trace = json.loads(row[0])
+        for key in ("sources", "additional"):
+            for source in trace.get(key, []):
+                protect(source)
+    return protected
 
 
 def ensure_path(con, parent, parts):
@@ -387,7 +437,15 @@ def ensure_path(con, parent, parts):
 
 
 def import_document(
-    stream, name, *, destination=None, subfolders=(), on_create=None, on_import=None
+    stream,
+    name,
+    *,
+    destination=None,
+    subfolders=(),
+    on_create=None,
+    on_import=None,
+    read_image=None,
+    image_parent=Path("."),
 ):
     name = Path(name).name
     suffix = Path(name).suffix.lower()
@@ -405,7 +463,7 @@ def import_document(
     digest = hashlib.sha256()
     if kind != "pdf":
         digest.update(kind.encode() + b"\0")
-    with tempfile.TemporaryDirectory(dir=HOME) as folder:
+    with tempfile.TemporaryDirectory(dir=HOME) as folder, ExitStack() as locks:
         source = Path(folder) / ("source" + suffix)
         with source.open("wb") as tmp:
             source.chmod(0o600)
@@ -413,18 +471,53 @@ def import_document(
                 tmp.write(chunk)
                 digest.update(chunk)
         doc = digest.hexdigest()
+        markdown = fingerprint = None
+        images = {}
+        upgrade_images = False
+        if kind == "markdown":
+            try:
+                markdown = markup.markdown_html(source)
+            except ValueError as exc:
+                raise HTTPException(422, "空の文書か、UTF-8でないMarkdownです。") from exc
+        if markdown and "<img" in markdown[0].lower():
+            refs = markdown_images.References(markdown[0], image_parent)
+            if read_image:
+                images = refs.load(read_image)
+            # Keep the original ID for the first rendering and legacy upgrades.
+            # Once resolved, even an empty set of images is a distinct edition.
+            locks.enter_context(_layout_lock(doc))
+            fingerprint = markdown_images.fingerprint(doc, images)
+            with db() as con:
+                first = con.execute(
+                    "SELECT fingerprint FROM markdown_images WHERE doc=?", (doc,)
+                ).fetchone()
+            if first and first[0] != fingerprint:
+                doc = fingerprint
+            upgrade_images = bool(images and not first)
         target = path(doc)
         original = original_path(doc, kind)
         # Reuse the exact pages to which existing selections refer. Recheck
         # identity inside the write transaction in case another import won.
-        prepared = None
+        prepared = fixed = None
+        refresh = False
         if target.is_file() and original.is_file():
             with db() as con:
                 exists = con.execute("SELECT 1 FROM documents WHERE id=?", (doc,)).fetchone()
+                refresh = bool(exists and upgrade_images)
+                if refresh:
+                    anchors = _anchors(con, doc)
+                    if anchors is not None:
+                        fixed = (target, refs.tags, anchors)
         else:
             exists = False
-        if not exists:
-            prepared = prepare_pages(source, kind, folder)
+        if not exists or refresh:
+            prepared = prepare_pages(
+                source, kind, folder, markdown=markdown, images=images, fixed=fixed
+            )
+            if refresh and not fixed:
+                with PDF_LOCK, pdf.open(target) as old:
+                    old_toc = old.get_toc()
+                headings = _headings(prepared[0])
         with db(True) as con:
             exists = con.execute("SELECT 1 FROM documents WHERE id=?", (doc,)).fetchone()
             if on_create and exists:
@@ -446,6 +539,16 @@ def import_document(
                     )
             elif not on_import:
                 con.execute("UPDATE documents SET opened=? WHERE id=?", (time.time(), doc))
+            if refresh:
+                if anchors != _anchors(con, doc):
+                    raise HTTPException(409, "閲覧位置が変わりました。再度取り込んでください。")
+                if not fixed:
+                    _update_view(con, doc, prepared[1], old_toc, headings, True)
+                _clear_index(con, doc)
+            if fingerprint and prepared:
+                con.execute(
+                    "INSERT OR REPLACE INTO markdown_images VALUES(?,?)", (doc, fingerprint)
+                )
             result = document(con, doc)
             if on_create:
                 on_create(con, result)
@@ -454,7 +557,7 @@ def import_document(
             if prepared:
                 if original != target and not original.exists():
                     source.replace(original)
-                if not target.exists():
+                if refresh or not target.exists():
                     prepared[0].replace(target)
             return result
 

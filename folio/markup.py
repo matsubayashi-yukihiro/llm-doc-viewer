@@ -121,33 +121,37 @@ def decode(raw: bytes, kind: str) -> str:
     return text
 
 
-def replace_external_images(body):
-    image = body.find("img", None, None)
-    while image:
-        following = image.find_next("img", None, None)
-        attrs = image.get_attributes()
-        # Some MuPDF versions stop reporting attributes at an empty alt="".
-        # Leave those to Story, which can still see the embedded image.
-        if "src" in attrs and not attrs["src"].lower().startswith("data:image/"):
-            alt = attrs.get("alt", "画像")
-            if alt:
-                image.insert_before(body.create_text_node(f"〔{alt}〕"))
-            image.remove()
-        image = following
-
-
 def markdown_html(source: Path) -> tuple[str, bool]:
-    text = decode(source.read_bytes(), "markdown")
+    return markdown_content(source.read_bytes())
+
+
+def markdown_content(raw: bytes) -> tuple[str, bool]:
+    text = decode(raw, "markdown")
     env = {}
     html = markdown_parser().render(text, env)
     return html, env.get("has_math", False)
 
 
-def print_markdown(html: str, target: Path):
-    # Chromium handles TeX typography and tables that Story cannot paginate.
-    style = CSS + "td, th { overflow-wrap: anywhere; vertical-align: middle; }"
+def print_markdown(html: str, target: Path, images=None):
+    # Chromium handles TeX, SVG images and tables that Story cannot paginate.
+    style = (
+        CSS
+        + """
+    td, th { overflow-wrap: anywhere; vertical-align: middle; }
+    img { max-height: 245mm; object-fit: contain; break-inside: avoid; }
+    p:has(> img:only-child) { break-after: avoid; }
+    """
+    )
     chromium(
-        f'<!doctype html><html lang="ja"><style>{style}</style><body>{html}', target, "--markdown"
+        json.dumps(
+            {
+                "html": f'<!doctype html><html lang="ja"><style>{style}</style><body>{html}',
+                "images": images or {},
+            },
+            ensure_ascii=False,
+        ),
+        target,
+        "--markdown",
     )
 
 
@@ -156,7 +160,6 @@ def render_markdown(html: str, target: Path, creator: str) -> int:
     # An empty archive gives the layout engine no directory or URL to resolve
     # files against. Story lays out text, CSS and embedded images without a JS VM.
     story = pdf.Story(html, user_css=CSS, em=11.5, archive=pdf.Archive())
-    replace_external_images(story.body)
     paper = pdf.paper_rect("a4")
     content = paper + (48, 46, -48, -46)
     toc = []

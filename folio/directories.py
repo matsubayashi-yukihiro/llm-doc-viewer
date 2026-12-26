@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from . import catalog
@@ -120,15 +120,56 @@ def scan(task, root):
 
 
 def stamp(stream):
-    info = os.fstat(stream.fileno())
+    return signature(os.fstat(stream.fileno()))
+
+
+def signature(info):
     if not stat.S_ISREG(info.st_mode):
         raise OSError("Not a regular file")
     return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
 
 
+def local_image(task, root, path, limit=None):
+    # Apply the same exclusions as scan(), including to intermediate directories.
+    if (
+        path.is_absolute()
+        or any(part.startswith(".") for part in path.parts)
+        or (Path(task.path) / path).is_relative_to(st.HOME)
+    ):
+        return None, None
+    try:
+        with (
+            directory(path.parent, root) as fd,
+            os.fdopen(
+                os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb"
+            ) as stream,
+        ):
+            key = stamp(stream)
+            if limit is None or os.fstat(stream.fileno()).st_size > limit:
+                return key, None
+            data = stream.read(limit + 1)
+            if stamp(stream) != key:
+                raise HTTPException(409, "読み取り中に画像が変わりました。再度同期してください。")
+            return key, data
+    except OSError:
+        return None, None
+
+
 def subfolders(relative):
     parent = Path(relative).parent
     return catalog.parts(str(parent)) if parent.parts else ()
+
+
+def file_link(con, doc):
+    # A deduplicated document can have several originals. Prefer the one that
+    # placed it in the library, and never guess between unowned copies.
+    links = con.execute(
+        """SELECT source,relative,placed FROM sync_files WHERE doc=?
+           ORDER BY placed IS NULL LIMIT 2""",
+        (doc,),
+    ).fetchall()
+    if links and (len(links) == 1 or links[0]["placed"]):
+        return dict(source=links[0]["source"], relative=links[0]["relative"])
 
 
 def release(con, task, old):
@@ -173,11 +214,30 @@ def import_file(task, root, relative, old, jobs):
         ) as stream,
     ):
         signature = stamp(stream)
-        if old and old["stamp"] == signature:
-            kind = st.FORMATS[path.suffix.lower()]
-            if st.path(old["doc"]).is_file() and st.original_path(old["doc"], kind).is_file():
+        kind = st.FORMATS[path.suffix.lower()]
+        images = {}
+        if old and st.path(old["doc"]).is_file() and st.original_path(old["doc"], kind).is_file():
+            unchanged = signature == old["stamp"]
+            if unchanged and kind == "markdown":
+                manifest = old["manifest"] if "manifest" in old.keys() else None
+                if manifest:
+                    unchanged = all(
+                        local_image(task, root, Path(name))[0] == key
+                        for name, key in json.loads(manifest).items()
+                    )
+                else:
+                    # Before image support the stamp described only the Markdown.
+                    data = stream.read()
+                    stream.seek(0)
+                    unchanged = b"![" not in data and b"<img" not in data.lower()
+            if unchanged:
                 report.unchanged += 1
                 return
+
+        def read_image(relative_image, limit):
+            key, data = local_image(task, root, relative_image, limit)
+            images[str(relative_image)] = key
+            return data
 
         def record(con, doc, placed):
             nonlocal added
@@ -191,6 +251,7 @@ def import_file(task, root, relative, old, jobs):
                     "UPDATE sync_files SET stamp=? WHERE source=? AND relative=?",
                     (signature, task.id, relative),
                 )
+                record_images(con)
                 return
             # A one-time folder import may already occupy exactly this location.
             # Leave a copy with a different name, folder or owner alone.
@@ -209,8 +270,16 @@ def import_file(task, root, relative, old, jobs):
                 "INSERT OR REPLACE INTO sync_files VALUES(?,?,?,?,?)",
                 (task.id, relative, signature, doc["id"], doc["folder"] if placed else None),
             )
+            record_images(con)
             if old:
                 release(con, task, previous)
+
+        def record_images(con):
+            if kind == "markdown":
+                con.execute(
+                    "INSERT OR REPLACE INTO sync_images VALUES(?,?,?)",
+                    (task.id, relative, st.encode(images)),
+                )
 
         doc = st.import_document(
             stream,
@@ -218,6 +287,8 @@ def import_file(task, root, relative, old, jobs):
             destination=task.folder,
             subfolders=subfolders(relative),
             on_import=record,
+            read_image=read_image,
+            image_parent=path.parent,
         )
     if old and old["doc"] == doc["id"]:
         report.unchanged += 1
@@ -228,6 +299,7 @@ def import_file(task, root, relative, old, jobs):
     else:
         report.reused += 1
     jobs.put(doc["id"])
+    return doc
 
 
 def synchronize(task, jobs):
@@ -241,7 +313,11 @@ def synchronize(task, jobs):
         with st.db() as con:
             before = {
                 row["relative"]: row
-                for row in con.execute("SELECT * FROM sync_files WHERE source=?", (task.id,))
+                for row in con.execute(
+                    """SELECT f.*,manifest FROM sync_files f LEFT JOIN sync_images
+                       USING(source,relative) WHERE source=?""",
+                    (task.id,),
+                )
             }
         for relative in files:
             if report.cancelled:
@@ -274,6 +350,7 @@ class Worker(threading.Thread):
         super().__init__(daemon=True, name="folio-directories")
         self.jobs = jobs
         self.changed = threading.Condition()
+        self.importing = threading.Lock()
         self.stopping = False
         self.tasks = {}
         with st.db() as con:
@@ -316,10 +393,44 @@ class Worker(threading.Thread):
                         return task
                 self.changed.wait(timeout)
 
+    def refresh_file(self, link):
+        """Reindex an edited original using the same versioning as a full sync."""
+        path = Path(link["relative"])
+        with directory(Path(link["path"])) as root:
+            with directory(path.parent, root) as parent:
+                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                # A referenced figure can change independently of the Markdown.
+                if signature(current) == link["stamp"] and not link["has_images"]:
+                    return None
+        updated = self.reload_file(link["source"], link["relative"])
+        return updated if updated["id"] != link["doc"] else None
+
+    def reload_file(self, key, relative):
+        # Resolve the registered file again under the sync lock. A background
+        # sync may already have replaced the version still open in the reader.
+        with self.importing:
+            with st.db() as con:
+                old = st.one(
+                    con,
+                    """SELECT f.*,s.path,s.folder,manifest FROM sync_files f
+                       JOIN sync_sources s ON s.id=f.source
+                       LEFT JOIN sync_images USING(source,relative)
+                       WHERE f.source=? AND f.relative=?""",
+                    key, relative,
+                )
+            task = Task(key, old["path"], old["folder"], "manual")
+            with directory(Path(task.path)) as root:
+                updated = import_file(task, root, old["relative"], old, self.jobs)
+            if updated:
+                return updated
+            with st.db() as con:
+                return st.document(con, old["doc"])
+
     def run(self):
         while task := self.next_task():
             try:
-                synchronize(task, self.jobs)
+                with self.importing:
+                    synchronize(task, self.jobs)
             except OSError:
                 task.result.error(
                     "", "同期元のフォルダを開けません。パスと読み取り権限を確認してください。"
@@ -402,6 +513,14 @@ def sync(request: Request, key: str):
         task.state = "queued"
         worker.changed.notify()
     return True
+
+
+@router.post("/{key}/reload")
+def reload_file(request: Request, key: str, relative: str = Body(embed=True)):
+    try:
+        return request.app.state.directories.reload_file(key, relative)
+    except OSError as exc:
+        raise HTTPException(409, "同期元のファイルを読み込めません。原本を確認してください。") from exc
 
 
 @router.post("/{key}/cancel")

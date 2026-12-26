@@ -13,6 +13,7 @@ import {
 } from "lucide-react"
 import {
   api,
+  ApiError,
   pageLabel,
   type Data,
   type Doc,
@@ -29,7 +30,8 @@ import type { Engine } from "./engine"
 import { Reader } from "./Reader"
 import { Chat, type Draft } from "./Chat"
 import { CodexSettings, useCodexChoice, type ModelControls } from "./CodexSettings"
-import { DocumentTabs, useDocumentTabs, type Activity } from "./DocumentTabs"
+import { DocumentTabs, useDocumentTabs, type Activity, type OpenDocument } from "./DocumentTabs"
+import { workspaceNote } from "./WorkspaceFiles"
 import { LibraryManager, QuickOpen } from "./LibraryManager"
 import { savedIds } from "./TabStrip"
 import { Rename } from "./Rename"
@@ -103,7 +105,10 @@ function Settings({
         {config.vision ? "画像対応" : "文字入力のみ"}
       </label>
       {live && config.provider === "codex" && config.effort && (
-        <CodexSettings {...codex} />
+        <>
+          <CodexSettings {...codex} />
+          <p>{workspaceNote}「このページのみ」「選択範囲のみ」ではファイル操作を無効にします。</p>
+        </>
       )}
       <div className="endpoint">{config.url || "無効な接続先"}</div>
       {config.provider === "codex" ? (
@@ -211,6 +216,8 @@ function Settings({
 type Dialog = "settings" | "threads" | "help" | "new" | "theme" | undefined
 interface PanelProps extends Controls {
   id: string
+  initialPosition?: Position
+  open: OpenDocument
   active: boolean
   keepReader: boolean
   modal: Dialog
@@ -311,15 +318,21 @@ function Workspace({
     id = doc.id,
     base = "docs/" + id
   const engine = useRef<Engine | null>(null)
+  // Keep the original link while this tab is open, even if a sync or a
+  // completed edit has already moved this edition into the archive.
+  const source = useRef(data.sync)
+  const isActive = useRef(active)
+  isActive.current = active
   const history = useRef<Position[]>([])
   const [view, setView] = useState<View>(() => ({
     rail: innerWidth > 1080,
     pane: innerWidth > 860,
     marks: true,
+    position: controls.initialPosition,
     ...doc.view,
   }))
   const state = useRef(view)
-  const [page, setPage] = useState(doc.view.position?.page || 1)
+  const [page, setPage] = useState(view.position?.page || 1)
   const [draft, setDraft] = useState<Draft | undefined>(
     data.threads.length ? undefined : { id: 0, origin: { type: "page", p: page, boxes: [] }, prompt: "" },
   )
@@ -417,6 +430,9 @@ function Workspace({
   }
   async function refresh(target?: Target) {
     const fresh = await api<Data>(base)
+    if (target?.answer && fresh.threads.some((t) =>
+      t.messages.some((m) => m.id === target.answer && m.trace.work?.files.length),
+    )) void reload().catch((err) => report(err.message))
     // Switching documents leaves the originating conversation selected.
     // An explicit choice within this document takes precedence over a late reply.
     if (target?.answer && selection.current !== revision) {
@@ -438,6 +454,48 @@ function Workspace({
       setDraft(undefined)
     }
   }
+  async function reloadDocument(signal: AbortSignal) {
+    const read = () => api<Data>(base, undefined, "GET", signal)
+    // A folder can be registered or unlinked while this tab stays mounted.
+    let fresh = source.current ? undefined : await read()
+    const link = source.current ?? fresh?.sync
+    if (link) {
+      let next: Doc | undefined
+      try {
+        next = await api<Doc>(
+          "library/directories/" + link.source + "/reload",
+          { relative: link.relative },
+          "POST",
+          signal,
+        )
+        source.current = link
+        fresh = undefined
+      } catch (err) {
+        // A removed registration leaves the library copy available. Surface
+        // actual read and conversion failures while the link still exists.
+        if (!(err instanceof ApiError && err.status === 404)) throw err
+        source.current = null
+      }
+      if (next && next.id !== id) {
+        if (signal.aborted) return false
+        const point = engine.current?.position() ?? state.current.position
+        controls.open(
+          next,
+          isActive.current,
+          point && { ...point, page: Math.min(point.page, next.total) },
+        )
+        void reload().catch((err) => report(err.message))
+        if (isActive.current) report("新版を開きました。元の会話は変更前のタブに残っています。")
+        return false
+      }
+    }
+    const latest = fresh ?? (await read())
+    // Keep the local view, draft and any replies received during the reload.
+    change((prev) => ({ ...latest, threads: prev.threads }))
+    if (latest.document.name !== doc.name || latest.document.total !== doc.total)
+      void reload().catch((err) => report(err.message))
+    return true
+  }
   return (
     <>
       <WorkspaceBody active={active}>
@@ -452,6 +510,7 @@ function Workspace({
             threads={data.threads}
             draft={draft?.origin}
             engine={engine}
+            reload={reloadDocument}
             start={start}
             update={update}
             onPage={setPageNumber}
@@ -461,6 +520,7 @@ function Workspace({
         )}
         <Chat
           data={data}
+          open={controls.open}
           page={page}
           live={live}
           setLive={controls.setLive}
@@ -562,7 +622,7 @@ function App() {
 
 function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) {
   const appearance = useTheme()
-  const documents = useDocumentTabs(library.docs)
+  const documents = useDocumentTabs(library)
   const [modal, setModal] = useState<Dialog>()
   const [live, setLive] = useState(() => {
     const saved = localStorage.getItem("folio-live")
@@ -596,10 +656,15 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
     setModal(undefined)
     setFiles(false)
     setNotice("")
+    const images = new Map<string, File>()
     const items = selected
-      ? Array.from(selected).filter(
-          (file) => !directory || /\.(?:pdf|html?|md|markdown)$/i.test(file.name),
-        )
+      ? Array.from(selected).filter((file) => {
+          if (/\.(?:svg|png|jpe?g|gif|webp|avif)$/i.test(file.name)) {
+            images.set(file.webkitRelativePath || file.name, file)
+            return false
+          }
+          return !directory || /\.(?:pdf|html?|md|markdown)$/i.test(file.name)
+        })
       : [null]
     if (!items.length) return report("取り込めるPDF、HTML、Markdownがありません。")
     const bulk = destination !== null || items.length > 10
@@ -619,6 +684,13 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
             form.append("directory", file.webkitRelativePath.split("/").slice(0, -1).join("/"))
         }
         try {
+          if (file && images.size && /\.(?:md|markdown)$/i.test(file.name)) {
+            const paths = await api<string[]>("import/markdown-images", form)
+            for (const path of paths) {
+              const image = images.get(path)
+              if (image) form.append("images", image, path)
+            }
+          }
           const doc = await api<Doc>(file ? "import" : "sample", file ? form : {})
           if (!bulk) documents.open(doc, !imported)
           imported++
@@ -682,7 +754,7 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
       <input
         ref={input}
         type="file"
-        accept=".pdf,.html,.htm,.md,.markdown,application/pdf,text/html,text/markdown"
+        accept=".pdf,.html,.htm,.md,.markdown,application/pdf,text/html,text/markdown,.png,.jpg,.jpeg,.svg,.gif,.webp,.avif"
         multiple
         hidden
         onChange={(e) => {
@@ -692,7 +764,7 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
         }}
       />
       <header className="top">
-        <DocumentTabs {...documents} managing={managing} rename={setRenaming} />
+        <DocumentTabs {...documents} folder={folder} managing={managing} rename={setRenaming} />
         <div className="top-actions">
           <button id="open" title="文書を開く" onClick={() => setFiles(true)}>
             <FolderOpen />
@@ -724,6 +796,7 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
       </header>
       <LibraryManager
         active={!documents.active}
+        openTabs={documents.visible}
         library={library}
         folder={folder}
         setFolder={setFolder}
@@ -770,7 +843,7 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
             </li>
             <li>
               PDF、HTML、Markdownを選ぶか画面にドロップします。原本は変更せず、このPCにコピーします。
-              HTMLとMarkdownには閲覧用のページ番号が付きます。スクリプトや外部ファイルは読み込みません。
+              HTMLとMarkdownには閲覧用のページ番号が付きます。Markdownの画像は一緒に選ぶか、画像を含むフォルダごと取り込んでください。外部サイトからの読み込みやスクリプトの実行は行いません。
             </li>
             <li>
               複数のファイルは上部の文書タブで切り替えます。別の文書を読んでいる間も回答を続けます。
@@ -818,10 +891,12 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
           </p>
         </Modal>
       )}
-      {documents.tabs.map(({ id }) => (
+      {documents.tabs.map(({ id, start }) => (
         <DocumentPanel
           key={id}
           id={id}
+          initialPosition={start}
+          open={documents.open}
           active={documents.active === id}
           keepReader={documents.readers.includes(id)}
           modal={documents.active === id ? modal : undefined}

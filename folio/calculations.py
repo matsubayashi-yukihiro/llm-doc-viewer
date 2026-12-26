@@ -1,4 +1,4 @@
-"""Per-answer numerical work. Untrusted code only runs in _kernel.py."""
+"""Per-answer numerical work. run_python always runs in _kernel.py."""
 
 import base64
 import io
@@ -12,6 +12,7 @@ import uuid
 
 from PIL import Image
 
+from . import workspace
 from .document_tools import DocumentTools, spec
 from .plot_style import MATPLOTLIB_GUIDE, PLOT_DEFAULTS
 from .storage import encode
@@ -115,18 +116,23 @@ def save_plots(con, plan):
 
 
 class AnalysisTools:
-    """Add computation without granting any additional document access."""
+    """Tools for the final answer only, never classification or intermediate summaries."""
 
     def __init__(self, plan, reader=None):
         self.reader = reader
         self.vision = reader.vision if reader else plan.get("vision", False)
         self.specs = [*(reader.specs if reader else []), PYTHON]
+        self.workspace = plan.get("_workspace")
+        if self.workspace:
+            self.specs.extend(workspace.SPECS)
         self.runs = plan.setdefault("calculations", [])
         self.plots = plan.setdefault("_plots", {})
 
     @property
     def instructions(self):
-        return (self.reader.instructions if self.reader else "") + GUIDE
+        return (self.reader.instructions if self.reader else "") + GUIDE + (
+            workspace.GUIDE if self.workspace else ""
+        )
 
     @property
     def read_request(self):

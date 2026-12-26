@@ -419,15 +419,19 @@ def infer(plan, tools=None, emit=None):
 
 
 @cache
-def example_id():
-    return hashlib.sha256((store.ROOT / "assets/manual.pdf").read_bytes()).hexdigest()
+def example_ids():
+    # The former sample has identical pages, but a different PDF title and ID.
+    return {
+        "4358c27ebb259fc74112a0d5d06813bfa1ac2b31fba856ebe70bf52e0a773c6b",
+        hashlib.sha256((store.ROOT / "assets/manual.pdf").read_bytes()).hexdigest(),
+    }
 
 
 def mock(plan):
     q = plan["q"]
     source = plan["sources"][0]
     page = source["p"]
-    if plan["doc"] == example_id():
+    if plan["doc"] in example_ids():
 
         def evidence(p):
             return "".join("".join(s["text"].split()) for s in plan["sources"] if s["p"] == p)
@@ -543,6 +547,7 @@ def trace(plan, answer):
         "viewer": plan.get("viewer"),
         "sourceReads": plan.get("sourceReads", []),
         "calculations": plan.get("calculations", []),
+        **({"work": plan["_workspace"].trace} if plan.get("_workspace") else {}),
         "target": target,
         "additional": plan.get("additional", []),
         "batches": len(plan["batches"]),

@@ -19,7 +19,7 @@ import {
   Search,
   X,
 } from "lucide-react"
-import { formatNames, type FileInfo, type Library } from "./api"
+import { api, formatNames, type FileInfo, type Folder, type Library, type Position } from "./api"
 import { moved, savedIds, TabStrip } from "./TabStrip"
 import { appName, Icon, Modal } from "./ui"
 
@@ -30,7 +30,7 @@ const labels = {
   error: "エラー",
 }
 export type Activity = keyof typeof labels
-export type OpenDocument = (file: FileInfo, focus?: boolean) => void
+export type OpenDocument = (file: FileInfo, focus?: boolean, start?: Position) => void
 
 export function fileClicks(open: (focus: boolean) => void) {
   return {
@@ -47,7 +47,7 @@ export function fileClicks(open: (focus: boolean) => void) {
   }
 }
 
-type DocumentTab = FileInfo & { activity?: Activity }
+type DocumentTab = FileInfo & { activity?: Activity; start?: Position }
 type Session = {
   // Keep mounted panels in creation order, even when their labels move.
   tabs: DocumentTab[]
@@ -95,13 +95,56 @@ function prune(session: Session) {
   return { ...session, tabs }
 }
 
-export function useDocumentTabs(docs: Library["docs"]) {
+// The initial library contains only recent files and restored tabs. An older
+// file can be opened from search without ever loading its reader.
+function useTabFiles(docs: Library["docs"], order: string[]) {
+  const index = useMemo(() => new Map(docs.map((d) => [d.id, d])), [docs])
+  const [lookup, setLookup] = useState<{ source: typeof index; files: typeof index }>()
+  const files = lookup?.source === index ? lookup.files : index
+  useEffect(() => {
+    const missing = order.filter((id) => !files.has(id))
+    if (!missing.length) return
+    const request = new AbortController()
+    api<Library["docs"]>("library/lookup", missing, "POST", request.signal).then(
+      (found) => {
+        if (request.signal.aborted || !found.length) return
+        const next = new Map(files)
+        for (const file of found) next.set(file.id, file)
+        setLookup({ source: index, files: next })
+      },
+      (error) => {
+        if (!request.signal.aborted) console.warn("文書の保存先を取得できませんでした。", error)
+      },
+    )
+    return () => request.abort()
+  }, [order, files, index])
+  return files
+}
+
+export function useDocumentTabs({ docs, folders }: Library) {
   const [session, setSession] = useState(() => restore(docs))
   const { tabs, order, active, pinned, recent, readers } = session
+  const files = useTabFiles(docs, order)
+  const locations = useMemo(() => {
+    const index = new Map<string, Pick<Folder, "path" | "parent">>(folders.map((f) => [f.id, f]))
+    index.set("", { path: "未整理", parent: null })
+    index.set("archive", { path: "同期履歴", parent: null })
+    return index
+  }, [folders])
   // New tabs can precede the library refresh during a multi-file import.
-  const names = useMemo(() => new Map(docs.map((d) => [d.id, d.name])), [docs])
-  const byId = new Map(tabs.map((t) => [t.id, { ...t, name: names.get(t.id) ?? t.name }]))
-  const visible = order.map((id, i) => ({ ...byId.get(id)!, pinned: i < pinned }))
+  const byId = new Map(tabs.map((t) => [t.id, { ...t, name: files.get(t.id)?.name ?? t.name }]))
+  const visible = order.map((id, i) => {
+    const file = files.get(id)
+    // Both the folder tree and the tab strip use the same path, innermost first.
+    const folderIds: string[] = []
+    let folderId = file && (file.archived ? "archive" : file.folder ?? "")
+    while (folderId !== undefined) {
+      folderIds.push(folderId)
+      folderId = locations.get(folderId)?.parent ?? undefined
+    }
+    const path = locations.get(folderIds[0])?.path
+    return { ...byId.get(id)!, pinned: i < pinned, folderIds, path }
+  })
   const closed = recent.map(({ id }) => byId.get(id)!)
   const selected = byId.get(active)
   useEffect(() => {
@@ -113,7 +156,7 @@ export function useDocumentTabs(docs: Library["docs"]) {
     document.title = `${selected?.name ?? "文書管理"} — ${appName}`
   }, [active, selected?.name])
 
-  function open({ id, name, format, extension, total }: FileInfo, focus = true) {
+  function open({ id, name, format, extension, total }: FileInfo, focus = true, start?: Position) {
     setSession((s) => {
       // The empty ID is the library tab, also when no documents are open yet.
       const active = focus ? id : s.active
@@ -128,7 +171,7 @@ export function useDocumentTabs(docs: Library["docs"]) {
           recent: s.recent.filter((t) => t.id !== id),
           tabs: s.tabs.some((t) => t.id === id)
             ? s.tabs
-            : [...s.tabs, { id, name, format, extension, total }],
+            : [...s.tabs, { id, name, format, extension, total, start }],
         },
         active,
       )
@@ -366,8 +409,9 @@ function TabMenu({
 export function DocumentTabs({
   rename,
   managing,
+  folder,
   ...documents
-}: Documents & { rename: (doc: FileInfo) => void; managing?: Activity }) {
+}: Documents & { rename: (doc: FileInfo) => void; managing?: Activity; folder: string }) {
   const { visible, active, open, close, move } = documents
   const [picker, setPicker] = useState(false)
   const [menu, setMenu] = useState<MenuPosition>()
@@ -391,7 +435,8 @@ export function DocumentTabs({
   }, [])
   function title(tab: VisibleTab) {
     const status = tab.activity && labels[tab.activity]
-    return tab.name + (tab.pinned ? "　固定済み" : "") + (status ? "　" + status : "")
+    const label = tab.name + (tab.pinned ? "　固定済み" : "") + (status ? "　" + status : "")
+    return tab.path ? label + "\n" + tab.path : label
   }
   return (
     <div className="document-tabs">
@@ -465,7 +510,12 @@ export function DocumentTabs({
                 ) : (
                   <FileText />
                 )}
-                <span className="ellipsis">{tab.name}</span>
+                <span
+                  className="ellipsis"
+                  data-in-folder={(!active && tab.folderIds.includes(folder)) || undefined}
+                >
+                  {tab.name}
+                </span>
                 {tab.activity && tab.activity !== "sending" ? (
                   <Status tab={tab} />
                 ) : (

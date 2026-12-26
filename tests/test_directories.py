@@ -1,13 +1,16 @@
 """Exercise directory imports with independent, temporary source and library trees."""
 
+import io
 import os
 import threading
 import time
 
+import pymupdf as pdf
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
-from folio import directories
+from folio import directories, workspace
 from folio import storage as st
 from folio.app import app
 
@@ -151,6 +154,40 @@ def test_changed_deleted_and_restored_files_keep_history(client, source):
     assert result.is_success and docs(client, "")[0]["id"] == latest["id"]
     assert not docs(client, "archive")
     assert note.read_text() == "# First"
+
+
+def test_reload_only_the_registered_file(client, source, tmp_path):
+    note = source / "a.md"
+    note.write_text("# Before")
+    task = register(client, source)
+    assert finished(client, task["id"])["result"]["added"] == 1
+    first = docs(client)[0]["id"]
+    url = URL + "/" + task["id"] + "/reload"
+    base = "/api/docs/" + first
+    assert client.get(base).json()["sync"] == {"source": task["id"], "relative": note.name}
+
+    def reload_note():
+        return client.post(url, json={"relative": note.name})
+
+    assert reload_note().json()["id"] == first
+    (source / "other.md").write_text("# Ignore")
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Private")
+    for path in ("other.md", "../outside.md", str(outside)):
+        assert client.post(url, json={"relative": path}).status_code == 404
+    note.unlink()
+    assert reload_note().status_code == 409
+    note.symlink_to(outside)
+    assert reload_note().status_code == 409
+    note.unlink()
+    note.write_text("# After")
+    latest = reload_note().json()["id"]
+    assert latest != first and [doc["id"] for doc in docs(client)] == [latest]
+    assert client.get(base + "/download").text == "# Before"
+    assert client.get(base).json()["sync"] is None
+    assert reload_note().json()["id"] == latest
+    assert client.delete(URL + "/" + task["id"]).is_success
+    assert reload_note().status_code == 404
 
 
 def test_moves_duplicates_and_manual_organization(client, source):
@@ -316,3 +353,189 @@ def test_markdown_pagination_retries_locally_and_preserves_source(client, source
     saved = docs(client)[0]
     assert saved["format"] == "markdown" and saved["total"] == 1
     assert client.get("/api/docs/" + saved["id"] + "/download").content == note.read_bytes()
+
+
+def png(color="red"):
+    out = io.BytesIO()
+    Image.new("RGB", (100, 60), color).save(out, "PNG")
+    return out.getvalue()
+
+
+SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" width="240" height="70">
+<rect width="240" height="70" fill="#00ccff"/></svg>"""
+
+
+def test_markdown_local_images_and_versioned_sync(client, source, tmp_path):
+    sub = source / "notes"
+    sub.mkdir()
+    figure = source / "試料 1.png"
+    figure.write_bytes(png())
+    (sub / "graph.svg").write_bytes(SVG)
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(png("green"))
+    (source / ".hidden.png").write_bytes(png("black"))
+    (sub / "link.png").symlink_to(secret)
+    (sub / "outside").symlink_to(tmp_path)
+    os.mkfifo(sub / "pipe.png")
+    note = sub / "report.md"
+    note.write_text(
+        "# Results $x_2$\n\n![Plot][figure]\n\n[figure]: ../試料%201.png?v=2\n\n"
+        '<img alt="Graph" src="./graph.svg">\n\n'
+        "![](link.png) ![](outside/secret.png) ![](../../secret.png) ![](../.hidden.png) "
+        "![](pipe.png) ![](https://example.invalid/remote.png)\n\n"
+        "\x60![](example.png)\x60"
+    )
+    task = register(client, source)
+    result = finished(client, task["id"])["result"]
+    assert result["added"] == result["total"] == 1, result
+    saved = docs(client)[0]
+    path = "/api/docs/" + saved["id"]
+    old = client.get(path + "/file").content
+    assert client.get(path + "/download").content == note.read_bytes()
+    with st.PDF_LOCK, pdf.open(stream=old, filetype="pdf") as doc:
+        page = doc[0]
+        assert "Plot" not in page.get_text() and "Graph" not in page.get_text()
+        assert "example.png" in page.get_text() and "$x" not in page.get_text()
+        assert any(d["fill"] == pytest.approx((0, 0.8, 1)) for d in page.get_drawings())
+        assert len(page.get_images()) == 1
+        assert page.get_pixmap().pixel(55, int(page.get_image_info()[0]["bbox"][1]) + 10) == (
+            255,
+            0,
+            0,
+        )
+    assert sync(client, task)["unchanged"] == 1
+    figure.write_bytes(png("blue"))
+    assert sync(client, task)["updated"] == 1
+    latest = docs(client)[0]
+    assert latest["id"] != saved["id"] and docs(client, "archive")[0]["id"] == saved["id"]
+    assert client.get(path + "/file").content == old
+    with st.PDF_LOCK, pdf.open(st.path(latest["id"])) as doc:
+        page = doc[0]
+        assert page.get_pixmap().pixel(55, int(page.get_image_info()[0]["bbox"][1]) + 10) == (
+            0,
+            0,
+            255,
+        )
+    figure.write_bytes(png())
+    assert sync(client, task)["updated"] == 1
+    assert docs(client)[0]["id"] == saved["id"]
+
+
+def test_browser_markdown_images_are_selected_by_relative_path(client):
+    content = b"# Report\n\n![Chart](../plots/a%20b.png)\n\n![](./diagram.svg)"
+    files = [("file", ("a.md", content))]
+    data = {"directory": "folder/notes"}
+    paths = client.post("/api/import/markdown-images", files=files, data=data).json()
+    assert paths == ["folder/notes/diagram.svg", "folder/plots/a b.png"]
+    files.extend([("images", (paths[1], png())), ("images", (paths[0], SVG))])
+    response = client.post("/api/import", files=files, data=data)
+    assert response.is_success, response.text
+    doc = response.json()["id"]
+    with st.PDF_LOCK, pdf.open(st.path(doc)) as file:
+        assert len(file[0].get_images()) == 1
+        assert any(d["fill"] == pytest.approx((0, 0.8, 1)) for d in file[0].get_drawings())
+        assert "Chart" not in file[0].get_text()
+    assert client.get(f"/api/docs/{doc}/download").content == content
+
+
+def test_removing_last_markdown_image_keeps_the_illustrated_edition(client, source):
+    note = source / "report.md"
+    note.write_text("# Report\n\n![Chart](chart.png)")
+    chart = source / "chart.png"
+    chart.write_bytes(png())
+    task = register(client, source)
+    assert finished(client, task["id"])["result"]["added"] == 1
+    first = docs(client)[0]["id"]
+    original = st.path(first).read_bytes()
+
+    chart.unlink()
+    assert sync(client, task)["updated"] == 1
+    missing = docs(client)[0]["id"]
+    assert missing != first and st.path(first).read_bytes() == original
+    with st.PDF_LOCK, pdf.open(st.path(missing)) as file:
+        assert "〔Chart〕" in file[0].get_text() and not file[0].get_images()
+    assert sync(client, task)["unchanged"] == 1
+    chart.write_bytes(png())
+    assert sync(client, task)["updated"] == 1
+    assert docs(client)[0]["id"] == first
+
+
+def test_identical_markdown_in_two_folders_uses_only_each_folders_images(client, source):
+    for name in ("a", "b"):
+        directory = source / name
+        directory.mkdir()
+        (directory / "report.md").write_text("# Report\n\n![Chart](chart.png)")
+    (source / "b" / "chart.png").write_bytes(png())
+    task = register(client, source)
+    assert finished(client, task["id"])["result"]["added"] == 2
+    by_folder = {d["folder"]: d["id"] for d in docs(client)}
+    folders = {f["name"]: f["id"] for f in client.get(BASE).json()["folders"]}
+    for name, expected in (("a", 0), ("b", 1)):
+        with st.PDF_LOCK, pdf.open(st.path(by_folder[folders[name]])) as file:
+            assert len(file[0].get_images()) == expected
+    assert sync(client, task)["unchanged"] == 2
+
+
+def test_workspace_refresh_detects_an_image_only_edit(client, source, tmp_path):
+    (source / "report.md").write_text("# Report\n\n![Chart](chart.png)")
+    chart = source / "chart.png"
+    chart.write_bytes(png())
+    task = register(client, source)
+    assert finished(client, task["id"])["result"]["added"] == 1
+    first = docs(client)[0]["id"]
+    with st.db() as con:
+        access = workspace.access(con, [first])
+    work = workspace.Workspace(access, [first], app.state.directories)
+    work.output = tmp_path / "output"
+    work.output.mkdir()
+    work.trace["commands"] = 1
+    chart.write_bytes(png("blue"))
+    work.finish()
+    assert not work.trace["warnings"]
+    (latest,) = work.trace["files"]
+    assert latest["id"] == docs(client)[0]["id"] != first
+    assert sync(client, task)["unchanged"] == 1
+
+
+def test_synced_legacy_markdown_restores_figures_without_moving_marks(client, source, tmp_path):
+    note = source / "illustrated.md"
+    note.write_text("# Before\n\n![Diagram](figure.svg)\n\n## Caption\n\nAfter")
+    task = register(client, source)
+    assert finished(client, task["id"])["result"]["added"] == 1
+    doc = docs(client)[0]["id"]
+    base = "/api/docs/" + doc
+    deadline = time.monotonic() + 5
+    while not client.get(base + "/progress").json()["ready"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    # Simulate a pre-image-sync import with a saved thread above the missing figure.
+    old = tmp_path / "old.pdf"
+    st.markup.print_markdown("<h1>Before</h1><p>〔Diagram〕</p><h2>Caption</h2><p>After</p>", old)
+    with st.PDF_LOCK, pdf.open(old) as file:
+        top = file[0].search_for("Before")[0]
+        box = list(top * ~file[0].transformation_matrix)
+        caption = file[0].search_for("Caption")[0]
+        dest = file.get_toc(simple=False)[1][3]["to"].y
+    old.replace(st.path(doc))
+    origin = {"type": "rect", "p": 1, "boxes": [{"p": 1, "box": box}]}
+    with st.db(True) as con:
+        con.execute("DELETE FROM sync_images")
+        con.execute("DELETE FROM markdown_images")
+        con.execute("INSERT INTO threads VALUES('t',?,?,'mark',NULL,1)", (doc, st.encode(origin)))
+    crop = st.render(doc, 1, box)
+    (source / "figure.svg").write_bytes(SVG)
+    assert sync(client, task)["failed"] == 0
+    assert docs(client)[0]["id"] == doc
+    assert client.get(base).json()["threads"][0]["origin"] == origin
+    assert client.get(base + "/download").content == note.read_bytes()
+    assert st.render(doc, 1, box) == crop
+    with st.PDF_LOCK, pdf.open(st.path(doc)) as file:
+        assert len(file) == 1 and "Diagram" not in file[0].get_text()
+        shape = next(d for d in file[0].get_drawings() if d["fill"] == pytest.approx((0, 0.8, 1)))
+        below = file[0].search_for("Caption")[0]
+        assert top.y1 < shape["rect"].y0 < shape["rect"].y1 < below.y0
+        assert file.get_toc(simple=False)[1][3]["to"].y - dest == pytest.approx(
+            below.y0 - caption.y0, abs=0.1
+        )
+    updated = st.path(doc).read_bytes()
+    assert sync(client, task)["unchanged"] == 1 and st.path(doc).read_bytes() == updated

@@ -22,6 +22,7 @@ import {
   MousePointer2,
   PanelLeft,
   Plus,
+  RefreshCw,
   RotateCw,
   Scan,
   Search,
@@ -50,6 +51,7 @@ export interface ReaderProps {
   active: string
   draft?: Origin
   engine: MutableRefObject<Engine | null>
+  reload: (signal: AbortSignal) => Promise<boolean>
   update: (state: View) => void
   onPage: (p: number) => void
   start: (o: Origin, prompt?: string) => void
@@ -75,7 +77,9 @@ export function Reader(props: ReaderProps) {
   const [query, setQuery] = useState("")
   const [results, setResults] = useState("0 / 0")
   const [back, setBack] = useState(props.history.at(-1)?.page || 0)
-  const [ready, setReady] = useState(false)
+  const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading")
+  const [reloading, setReloading] = useState(false)
+  const [revision, setRevision] = useState(0)
   const [selection, setSelection] = useState<{ o: Origin; x: number; y: number }>()
   const drag = useRef<
     { p: number; start: number[]; x: number; y: number; frame?: number } | undefined
@@ -86,6 +90,26 @@ export function Reader(props: ReaderProps) {
     engine.current?.select()
     if (panel.current?.contains(getSelection()?.anchorNode || null))
       getSelection()?.removeAllRanges()
+  }
+  async function reload() {
+    const pdf = engine.current
+    if (!pdf || reloading) return
+    const { signal } = pdf.controller
+    setReloading(true)
+    try {
+      if (!(await props.reload(signal)) || signal.aborted) return
+      if (await pdf.load()) {
+        setRevision((n) => n + 1)
+        setSearch(false)
+        setResults("0 / 0")
+        if (callbacks.current.visible) callbacks.current.report("文書を再読み込みしました。")
+      }
+    } catch (err) {
+      if (!signal.aborted && callbacks.current.visible)
+        callbacks.current.report("再読み込みできませんでした。" + (err as Error).message)
+    } finally {
+      setReloading(false)
+    }
   }
   useLayoutEffect(() => {
     if (!visible) return
@@ -102,20 +126,24 @@ export function Reader(props: ReaderProps) {
         zoom: (s) => setScale(Math.round(s * 100)),
         save: (position) => callbacks.current.update({ position }),
         results: (n, total) => setResults(n + " / " + total),
-        outline: setOutline,
+        outline: (items) => {
+          setOutline(items)
+          if (!items.length) setToc(false)
+        },
         back: setBack,
-        ready: () => setReady(true),
+        ready: () => setStatus("ready"),
         error: (msg) => {
-          // A failed load shouldn't be kept for the next visit, or show
-          // its error over a different document that is now in front.
           if (callbacks.current.visible) callbacks.current.report(msg)
-          engine.current?.destroy()
-          engine.current = null
+          setStatus((prev) => (prev === "ready" ? prev : "failed"))
         },
         open: (t) => callbacks.current.open(t),
       },
       props.history,
     ))
+    if (status === "failed" && !reloading) {
+      setStatus("loading")
+      void pdf.load()
+    }
     pdf.resume()
     if (rail.current) rail.current.scrollTop = railScroll.current
     const key = (e: KeyboardEvent) => {
@@ -162,7 +190,7 @@ export function Reader(props: ReaderProps) {
   useEffect(() => {
     if (!visible) return
     engine.current?.setMarks(view.marks === false ? [] : threads, draft ? "" : active, draft)
-  }, [visible, ready, threads, active, draft, view.marks])
+  }, [visible, status, threads, active, draft, view.marks])
   useEffect(() => {
     if (!visible) return
     const parent = rail.current,
@@ -245,6 +273,17 @@ export function Reader(props: ReaderProps) {
     setToc(false)
     update({ rail: true })
   }
+  function statusMessage() {
+    if (reloading) return "再読み込み中…"
+    if (status === "loading") return "文書を準備中"
+    if (status === "failed") return "文書を再読み込みしてください"
+    if (progress.noText.includes(page)) return "文字層なし · OCR未実施 · 文字検索対象外"
+    if (progress.ready) return ""
+    return progress.indexed === doc.total
+      ? "見出し・数式・表を確認中"
+      : "索引作成中 " + progress.indexed + " / " + doc.total
+  }
+  const message = statusMessage()
   // Switching tabs and index progress updates don't change the page list.
   const thumbnails = useMemo(() => {
     if (!view.rail || toc) return null
@@ -264,14 +303,14 @@ export function Reader(props: ReaderProps) {
           }}
         >
           <span className="thumb">
-            <img loading="lazy" alt="" src={imageUrl(doc.id, p, undefined, 400)} />
+            <img key={revision} loading="lazy" alt="" src={imageUrl(doc.id, p, undefined, 400)} />
           </span>
           {p}
           {marked.has(p) && <span className="mini-dot" />}
         </button>
       )
     })
-  }, [view.rail, toc, view.marks, threads, doc.id, doc.total, page, engine, update])
+  }, [view.rail, toc, view.marks, threads, doc.id, doc.total, page, engine, update, revision])
   return (
     <>
       {view.rail && (
@@ -400,6 +439,13 @@ export function Reader(props: ReaderProps) {
             </button>
           </div>
           <div className="group">
+            <Icon
+              name={RefreshCw}
+              id="reload"
+              title={reloading ? "再読み込み中" : "文書を再読み込み"}
+              action={reload}
+              disabled={reloading || status === "loading"}
+            />
             <Icon name={Search} id="search" title="文書内を検索" action={toggleSearch} />
             <Icon
               name={view.marks === false ? EyeOff : Eye}
@@ -444,17 +490,7 @@ export function Reader(props: ReaderProps) {
               元の位置に戻る（p.{back}）
             </button>
           )}
-          {(!ready || !progress.ready || progress.noText.includes(page)) && (
-            <div className="index-status">
-              {!ready
-                ? "文書を準備中"
-                : progress.noText.includes(page)
-                  ? "文字層なし · OCR未実施 · 文字検索対象外"
-                  : progress.indexed === doc.total
-                    ? "見出し・数式・表を確認中"
-                    : "索引作成中 " + progress.indexed + " / " + doc.total}
-            </div>
-          )}
+          {message && <div className="index-status">{message}</div>}
           {search && (
             <div id="searchBox">
               <input

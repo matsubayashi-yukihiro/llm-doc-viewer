@@ -21,6 +21,7 @@ import {
   type Calculation,
   type FileInfo,
   type FileSelection,
+  type Work,
 } from "./api"
 import { AnswerBody } from "./AnswerBody"
 import { BranchTabs, branchSelection, focusBranch, useBranchFeed } from "./ChatBranches"
@@ -32,6 +33,7 @@ import {
   type Pending,
 } from "./ChatProgress"
 import { Calculations, calculationNote } from "./Calculations"
+import { WorkspaceFiles, workspaceNote } from "./WorkspaceFiles"
 import { fileClicks, type Activity, type OpenDocument } from "./DocumentTabs"
 import { appName, Icon, Modal } from "./ui"
 import { Sidebar } from "./Sidebar"
@@ -70,6 +72,7 @@ type Turn = {
     reads?: Read[]
     matches?: (FileInfo & { path: string; opened: boolean })[]
     calculations?: Calculation[]
+    work?: Work
   }
 }
 type Evidence = {
@@ -549,6 +552,7 @@ export function LibraryChat({
                     onContextMenu={(e) => branchFromSelection(e, index, "answer")}
                   />
                   <Calculations runs={t.trace.calculations} />
+                  <WorkspaceFiles work={t.trace.work} open={open} />
                   {t.trace.matches?.map((d) => (
                     <button
                       key={d.id}
@@ -725,7 +729,9 @@ export function LibraryChat({
                   検索・質問では対象件数とページ数を伝え、必要に応じて文書名、フォルダ、同期元の更新日時、検索抜粋や開いた箇所を送ります。
                 </p>
               )}
-              {codex && ["auto", "search", "review"].includes(task) && <p>{calculationNote}</p>}
+              {codex && ["auto", "search", "review"].includes(task) && (
+                <><p>{calculationNote}</p><p>{workspaceNote}</p></>
+              )}
               {(task === "auto" || task === "organize") && (
                 <p>
                   分類では文書名、フォルダ名、各文書の先頭ページの抜粋を送ります。移動には分類案の適用が必要です。

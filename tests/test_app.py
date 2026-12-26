@@ -72,6 +72,8 @@ def test_manual_isolation(client, tmp_path):
     plan = post(c, manual + "/preview", q=q, origin=origin)
     assert plan["sources"][0]["image"]
     assert 5 in [s["p"] for s in plan["sources"]]
+    old_id = "4358c27ebb259fc74112a0d5d06813bfa1ac2b31fba856ebe70bf52e0a773c6b"
+    assert llm.mock({**plan, "doc": old_id}) == llm.mock(plan)
     base = post(c, manual + "/ask", q=q, origin=origin)
 
     def fork(tab, parent):
@@ -1168,12 +1170,16 @@ def test_dynamic_search_and_isolation(client, tmp_path, monkeypatch, stub):
     calls = [json.loads(line) for line in stub.read_text().splitlines()]
     setup = next(m["params"] for m in calls if m["method"] == "thread/start")
     assert setup["isolatedDynamicTools"] and not setup["config"]["features.shell_tool"]
+    assert setup["permissions"].startswith("folio-") and "sandbox" not in setup
     assert {t["name"] for t in setup["dynamicTools"]} == {
         "read_pages",
         "search_document",
         "read_section",
         "inspect_pdf",
         "run_python",
+        "workspace_file",
+        "workspace_shell",
+        "workspace_patch",
     }
     trace = client.get(path).json()["threads"][0]["messages"][-1]["trace"]
     sources = {s["p"]: s for s in trace["sources"]}
@@ -1192,7 +1198,7 @@ def test_dynamic_search_and_isolation(client, tmp_path, monkeypatch, stub):
     assert not follow["sources"]
     assert set(follow["target"]["pages"]) == set(range(201, 209)) | {241}
     limited = post(client, path + "/preview", q="p.241", origin=PAGE, mode="live", scope="page")
-    assert not limited["catalog"]
+    assert not limited["catalog"] and "workspace" not in limited
     assert [s["p"] for s in limited["sources"]] == [1]
 
 
@@ -1275,7 +1281,7 @@ def test_pdf_scope_and_vision_enforced_in_tools(client, tmp_path, monkeypatch, s
     assert not DocumentTools(restricted).call("inspect_pdf", inspect)["success"]
     origin = dict(type="rect", p=1, boxes=[dict(p=1, box=[40, 350, 200, 430])])
     crop = post(client, path + "/preview", q="何？", mode="live", origin=origin, scope="selection")
-    assert not crop["fileAccess"] and not crop["catalog"]
+    assert not crop["fileAccess"] and not crop["catalog"] and "workspace" not in crop
     monkeypatch.setenv("FOLIO_VISION", "0")
     text = post(client, path + "/preview", **req)
     assert not text["sources"][0]["image"]

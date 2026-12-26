@@ -5,6 +5,8 @@ import json
 import os
 import sys
 import time
+import tomllib
+from pathlib import Path
 
 
 def emit(**msg):
@@ -20,9 +22,10 @@ def model(name, default, *levels):
     }
 
 
-assert sys.argv[1:] == [
+assert sys.argv[1:8] == [
     "app-server", "--listen", "stdio://", "-c", "notify=[]", "-c", "tui.notifications=false"
 ]
+config = tomllib.loads("\n".join(sys.argv[9::2]))
 mode = os.getenv("STUB_MODE")
 turns = 0
 with open(os.environ["STUB_LOG"], "a") as log:
@@ -56,6 +59,17 @@ with open(os.environ["STUB_LOG"], "a") as log:
         elif method == "thread/start":
             naming = "書誌情報" in msg["params"]["developerInstructions"]
             tools = {t["name"] for t in msg["params"].get("dynamicTools", [])}
+            profile = msg["params"].get("permissions")
+            sandbox = {"type": "readOnly", "networkAccess": False}
+            if profile:
+                assert config["default_permissions"] == profile
+                fs = config["permissions"][profile]["filesystem"]
+                assert fs[os.getcwd()] == "write" and fs[":minimal"] == "read"
+                roots = [p for p, access in fs.items() if access == "write" and p != os.getcwd()]
+                sandbox.update(type="workspaceWrite", writableRoots=roots,
+                               excludeSlashTmp=True, excludeTmpdirEnvVar=True)
+                if mode == "unsafe":
+                    sandbox["writableRoots"].append("/")
             if mode == "error":
                 emit(id=msg["id"], error={"code": -32600, "message": "PRIVATE_DIAGNOSTIC"})
                 break
@@ -68,7 +82,11 @@ with open(os.environ["STUB_LOG"], "a") as log:
                     if mode == "mismatch"
                     else msg["params"]["config"]["model_reasoning_effort"],
                     "modelProvider": "openai",
-                    "sandbox": {"type": "readOnly", "networkAccess": False},
+                    "sandbox": sandbox,
+                    "approvalPolicy": "never",
+                    "cwd": os.getcwd(),
+                    "isolatedDynamicTools": True,
+                    "activePermissionProfile": {"id": profile} if profile else None,
                 },
             )
         elif method == "turn/start":
@@ -149,6 +167,40 @@ with open(os.environ["STUB_LOG"], "a") as log:
                     crop = call("inspect_pdf", args)["result"]["contentItems"]
                     assert "Diagram A" in crop[0]["text"] and "基準線" in crop[0]["text"]
                     assert crop[1]["imageUrl"].startswith("data:image/png;base64,")
+            if mode == "edit" or (
+                mode == "browser" and "TEST_EDIT_COPY" in str(msg["params"]["input"][-1])
+            ):
+                assert {"workspace_shell", "workspace_file", "workspace_patch"} <= tools
+                assert not call("workspace_shell", dict(command="pwd", cwd="/"))["result"]["success"]
+                assert "error" in call("workspace_patch", dict(patch="bad"), threadId="other")
+                assert not call("workspace_file", dict(file=0))["result"]["success"]
+                item = call("workspace_file", dict(file=1))["result"]
+                assert item["success"]
+                target = json.loads(item["contentItems"][0]["text"])
+                dest = Path(target["paths"][0])
+                if target["mode"] == "copy":
+                    assert dest.parent == Path.cwd() / "output"
+                else:
+                    assert dest.parent == Path(roots[0])
+                # Simulate a single edit of a test fixture, never run the argv.
+                emit(id=49, method="item/tool/call",
+                     params={**params, "tool": "workspace_shell",
+                             "arguments": {"command": "edit-fixture"}})
+                request = json.loads(next(sys.stdin))
+                assert request["method"] == "command/exec"
+                command = request["params"]
+                assert command["permissionProfile"] == profile
+                assert command["command"][-1] == "edit-fixture"
+                assert command["cwd"] == (roots[0] if roots else os.getcwd())
+                assert dest.name in ("reading.html", "reading.md")
+                original = dest.read_bytes()
+                assert b"file-preview" in original
+                dest.write_bytes(original.replace(b"file-preview", b"file-revised"))
+                emit(id=51, method="item/tool/call",
+                     params={**params, "tool": "workspace_file", "arguments": {"file": 0}})
+                emit(id=request["id"], result={"exitCode": 0, "stdout": "ok", "stderr": ""})
+                assert json.loads(next(sys.stdin))["result"]["success"]
+                assert not json.loads(next(sys.stdin))["result"]["success"]
             if mode == "calculation" or "search_files" in tools:
                 assert "run_python" in tools
                 assert not call("run_python", dict(code="print(7)", cwd=".."))["result"]["success"]
