@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
-from folio import llm
+from folio import library_chat, llm
 from folio import storage as st
 from folio.app import app
 
@@ -276,6 +276,51 @@ def test_branches_stop_at_selected_message_and_respect_file_scope(client, monkey
     ]
     invalid = {**req, "fork": "answer", "thread": main["thread"], "parent": main["answer"]}
     assert client.post(BASE + "/ask", json=invalid).status_code == 422
+
+
+def test_delete_library_branch(client):
+    indexed(1)
+
+    def send(q, **extra):
+        return post(client, "/ask", selection=scope(client), task="review", q=q, **extra)
+
+    def delete(target):
+        return client.delete(BASE + "/threads/" + target["thread"], params={"tip": target["answer"]})
+
+    main = send("main")
+    branch = send("branch", fork="answer", parent=main["answer"])
+    more = send("more", thread=branch["thread"], parent=branch["answer"])
+    child = send("child", fork="question", parent=branch["answer"])
+    assert delete(main).status_code == 409
+    assert delete(more).status_code == 409
+    assert delete(child).is_success
+    assert delete(branch).status_code == 409
+    assert delete(more).is_success
+    [group] = client.get(BASE + "/threads").json()
+    assert [t["id"] for t in group["tabs"]] == [main["thread"]]
+    assert [t["question"] for t in turns(client, main)] == ["main"]
+    assert turns(client, branch) == []
+
+
+def test_delete_library_branch_during_answer(client, monkeypatch):
+    indexed(1)
+    req = dict(selection=scope(client), task="review", q="test")
+    main = post(client, "/ask", **req)
+    branch = post(client, "/ask", **req, fork="answer", parent=main["answer"])
+    url = BASE + "/threads/" + branch["thread"]
+    run = library_chat.run
+
+    def during_reply(*args):
+        response = client.delete(url, params={"tip": branch["answer"]})
+        assert response.status_code == 409
+        return run(*args)
+
+    monkeypatch.setattr(library_chat, "run", during_reply)
+    child = post(client, "/ask", **req, fork="question", parent=branch["answer"])
+    child_url = BASE + "/threads/" + child["thread"]
+    assert client.delete(child_url, params={"tip": child["answer"]}).is_success
+    later = post(client, "/ask", **req, thread=branch["thread"], parent=branch["answer"])
+    assert client.delete(url, params={"tip": later["answer"]}).is_success
 
 
 @pytest.mark.parametrize("task,ext", [("markdown", ".md"), ("html", ".html")])

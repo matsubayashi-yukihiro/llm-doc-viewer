@@ -22,6 +22,7 @@ from fastapi import HTTPException
 
 from . import APP_NAME, markdown_images, markup, sections
 
+logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path(os.environ.get("FOLIO_HOME", ROOT / ".folio")).resolve()
 HTML_CREATOR = f"{APP_NAME} HTML v2 (Chromium)"
@@ -39,6 +40,7 @@ FORMATS = {
 }
 # MuPDF objects must not be used concurrently in the same process.
 PDF_LOCK = threading.Lock()
+PDF_LAYOUT_VERSION = 1
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents(
  id TEXT PRIMARY KEY, name TEXT NOT NULL, total INTEGER NOT NULL, opened REAL NOT NULL,
@@ -48,7 +50,7 @@ CREATE TABLE IF NOT EXISTS pages(
 CREATE TABLE IF NOT EXISTS plots(id TEXT PRIMARY KEY, png BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS layouts(
  doc TEXT REFERENCES documents, p INTEGER, visual INTEGER, blocks TEXT, extra TEXT,
- PRIMARY KEY(doc,p));
+ version INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(doc,p));
 CREATE TABLE IF NOT EXISTS outlines(
  doc TEXT PRIMARY KEY REFERENCES documents, items TEXT, structured INTEGER);
 CREATE TABLE IF NOT EXISTS markdown_images(
@@ -154,6 +156,8 @@ def init():
         con.executescript(SCHEMA)
         if "folder" not in {row[1] for row in con.execute("PRAGMA table_info(documents)")}:
             con.execute("ALTER TABLE documents ADD COLUMN folder TEXT REFERENCES folders")
+        if "version" not in {row[1] for row in con.execute("PRAGMA table_info(layouts)")}:
+            con.execute("ALTER TABLE layouts ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
         con.executescript(CATALOG_SCHEMA)
     # External-content FTS adds an inverted index without copying the page text.
     # Build once for existing libraries. Updating a rendered document deletes
@@ -586,8 +590,31 @@ def page_data(con, doc, p):
         return extract(file[p - 1])
 
 
+def _ordered_blocks(blocks, groups):
+    """Use the model's reading order without dropping or duplicating native text."""
+    boxes = [g["group_bbox"] for g in groups]
+    matched = {}
+    for i, (x0, y0, x1, y1, _) in enumerate(blocks):
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        for rank, (left, top, right, bottom) in enumerate(boxes):
+            if left <= x <= right and top <= y <= bottom:
+                matched[i] = rank
+                break
+    # Preserve the positions of any blocks the model didn't classify.
+    ordered = blocks.copy()
+    for target, source in zip(matched, sorted(matched, key=matched.get)):
+        ordered[target] = blocks[source]
+    return ordered
+
+
+def _tables(finder):
+    return [
+        {"table": t.extract()} for t in finder.tables if t.row_count >= 2 and t.col_count >= 2
+    ]
+
+
 def layout(page, text, kind):
-    # MuPDF block order and unrotated top-left coordinates, in points.
+    # Unrotated top-left coordinates, in points.
     blocks = [
         [*[round(x, 2) for x in b[:4]], b[4].strip()]
         for b in page.get_text("blocks", sort=True, flags=0)
@@ -604,21 +631,35 @@ def layout(page, text, kind):
         )
         or bool(page.get_images())
     )
-    extra = []
     drawings = page.get_cdrawings()
-    if kind != "html" and drawings:
-        visual = True
-        # Limit expensive table detection to possible ruled grids.
-        if sum(len(d["items"]) for d in drawings) >= 4:
-            try:
-                for table in page.find_tables(strategy="lines_strict").tables:
-                    if table.row_count >= 2 and table.col_count >= 2:
-                        extra.append({"table": table.extract()})
-            except Exception:
-                logging.debug("Table geometry unavailable", exc_info=True)
-    elif kind == "html" and len(drawings) > 6:
-        visual = True
-    return visual, blocks, extra
+    if kind == "html":
+        return visual or len(drawings) > 6, blocks, []
+    visual = visual or bool(drawings)
+    ruled = sum(len(d["items"]) for d in drawings) >= 4
+    # Sorted native text pads horizontal gaps between columns with spaces.
+    # Avoid model inference on plain prose and pages without a text layer.
+    if kind == "pdf" and text and (
+        ruled or sum(1 for line in text.splitlines() if re.search(r"\S[ \t]{2,}\S", line)) >= 2
+    ):
+        try:
+            # Import activates the local ONNX models once, under PDF_LOCK.
+            os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+            import pymupdf.layout  # noqa: F401
+
+            # union combines predicted cell grids with the existing line detector.
+            extra = _tables(page.find_tables(union=True))
+            if not page.rotation and page.layout_information:
+                blocks = _ordered_blocks(blocks, page.layout_information)
+            return visual or bool(extra), blocks, extra
+        except Exception:
+            logger.warning("PDF layout analysis failed on page %s", page.number + 1, exc_info=True)
+    if ruled:
+        try:
+            finder = page.find_tables(strategy="lines_strict", use_layout=False)
+            return visual, blocks, _tables(finder)
+        except Exception:
+            logger.debug("Table geometry unavailable", exc_info=True)
+    return visual, blocks, []
 
 
 def read_pages(con, d, numbers, *, coordinates=False, original=False):
@@ -629,30 +670,34 @@ def read_pages(con, d, numbers, *, coordinates=False, original=False):
     file = None
     try:
         for p in numbers:
-            row = None
-            if not original:
-                row = con.execute(
-                    """SELECT text,links,visual,extra,CASE WHEN ? THEN blocks END
-                       FROM pages LEFT JOIN layouts USING(doc,p) WHERE doc=? AND p=?""",
-                    (coordinates, doc, p),
-                ).fetchone()
+            row = con.execute(
+                """SELECT text,links,visual,extra,CASE WHEN ? THEN blocks END
+                   FROM pages JOIN layouts USING(doc,p)
+                   WHERE doc=? AND p=? AND version>=? AND visual IS NOT NULL""",
+                (coordinates, doc, p, PDF_LAYOUT_VERSION if original else 0),
+            ).fetchone()
             geometry = {}
-            if row and row[2] is not None:
-                text, links = row[0], json.loads(row[1])
-                visual, extra = bool(row[2]), json.loads(row[3])
-                blocks = json.loads(row[4]) if coordinates else []
-            else:
+            if original or row is None:
                 with PDF_LOCK:
                     if file is None:
                         file = pdf.open(path(doc))
                     page = file[p - 1]
                     text, links = extract(page)
-                    visual, blocks, extra = layout(page, text, d["format"])
                     if original:
                         geometry = {
                             "size": [page.cropbox.width, page.cropbox.height],
                             "rotation": page.rotation,
                         }
+                    # PDF IDs are content hashes. Reuse only derived layout data
+                    # when the native text and links still match this page.
+                    if row is None or row[0] != text or row[1] != encode(links):
+                        row = None
+                        visual, blocks, extra = layout(page, text, d["format"])
+            else:
+                text, links = row[0], json.loads(row[1])
+            if row is not None:
+                visual, extra = bool(row[2]), json.loads(row[3])
+                blocks = json.loads(row[4]) if coordinates else []
             yield dict(
                 p=p,
                 text=text,
@@ -757,14 +802,30 @@ def index(doc, stop=None):
         _index(doc, stop)
 
 
+def pending_indexes(con):
+    """Finish incomplete imports first, then refresh old PDF layouts in place."""
+    for row in con.execute(
+        """SELECT id, name, NOT EXISTS (SELECT 1 FROM outlines WHERE doc=id)
+               OR total > (SELECT count(*) FROM pages WHERE doc=id) AS incomplete
+           FROM documents WHERE incomplete OR total >
+               (SELECT count(*) FROM layouts WHERE doc=id AND version>=?)
+           ORDER BY incomplete DESC, opened DESC""",
+        (PDF_LAYOUT_VERSION,),
+    ):
+        if row["incomplete"] or describe(row)["format"] == "pdf":
+            yield row["id"]
+
+
 def _index(doc, stop):
     """Commit between pages, also backfilling the layouts of existing libraries."""
     with db() as con:
         d = document(con, doc)
+        version = PDF_LAYOUT_VERSION if d["format"] == "pdf" else 0
         done = {
             r[0]
             for r in con.execute(
-                "SELECT p FROM pages JOIN layouts USING(doc,p) WHERE doc=?", (doc,)
+                "SELECT p FROM pages JOIN layouts USING(doc,p) WHERE doc=? AND version>=?",
+                (doc, version),
             )
         }
         if (
@@ -794,8 +855,11 @@ def _index(doc, stop):
                     "INSERT OR IGNORE INTO pages VALUES(?,?,?,?)", (doc, p, text, encode(links))
                 )
                 con.execute(
-                    "INSERT OR IGNORE INTO layouts VALUES(?,?,?,?,?)",
-                    (doc, p, visual, encode(blocks), encode(extra)),
+                    """INSERT INTO layouts(doc,p,visual,blocks,extra,version) VALUES(?,?,?,?,?,?)
+                       ON CONFLICT(doc,p) DO UPDATE SET visual=excluded.visual,
+                       blocks=excluded.blocks, extra=excluded.extra, version=excluded.version
+                       WHERE layouts.version < excluded.version""",
+                    (doc, p, visual, encode(blocks), encode(extra), version),
                 )
             if stop:
                 stop.wait(0.008)
@@ -864,6 +928,64 @@ def progress(con, doc):
     )
     ready = con.execute("SELECT structured FROM outlines WHERE doc=?", (doc,)).fetchone()
     return {"indexed": row[0], "noText": empty, "ready": bool(ready)}
+
+
+# The local server serves multiple browser windows. Keep a separate registration
+# per request so cancelling one answer cannot release another one's references.
+_answer_lock = threading.Lock()
+_pending_answers = {}
+
+
+@contextmanager
+def pending_answer(*ids):
+    token = object()
+    with _answer_lock:
+        _pending_answers[token] = {key for key in ids if key}
+    try:
+        yield
+    finally:
+        with _answer_lock:
+            del _pending_answers[token]
+
+
+@contextmanager
+def deleting_branch(key, *, library=False):
+    # Serialize the check and commit with registration, never with inference.
+    with _answer_lock, db(True) as con:
+        pending = set().union(*_pending_answers.values())
+        query = (
+            "SELECT id FROM library_turns WHERE thread=?"
+            if library
+            else "SELECT id FROM messages WHERE tab=?"
+        )
+        if key in pending or (
+            pending and any(r[0] in pending for r in con.execute(query, (key,)))
+        ):
+            raise HTTPException(409, "回答待ちの分岐や、その回答で参照している分岐は削除できません。")
+        yield con
+
+
+def delete_branch_messages(con, key, *, library=False):
+    # Plots are generated per answer. Documents created by a turn, and files
+    # already saved by the user, remain independent of the conversation.
+    if library:
+        table, branch, owner = "library_turns", "thread", "turn"
+    else:
+        table, branch, owner = "messages", "tab", "message"
+        con.execute(
+            "DELETE FROM refs WHERE message IN (SELECT id FROM messages WHERE tab=?)", (key,)
+        )
+    con.execute(
+        f"DELETE FROM pending_edits WHERE {owner} IN (SELECT id FROM {table} WHERE {branch}=?)",
+        (key,),
+    )
+    con.execute(
+        f"""DELETE FROM plots WHERE id IN (
+              SELECT p.value FROM {table} m, json_each(m.trace, '$.calculations') c,
+                   json_each(c.value, '$.plots') p WHERE m.{branch}=?)""",
+        (key,),
+    )
+    con.execute(f"DELETE FROM {table} WHERE {branch}=?", (key,))
 
 
 def threads(con, doc):

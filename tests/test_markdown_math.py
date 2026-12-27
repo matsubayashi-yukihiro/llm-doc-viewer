@@ -143,7 +143,7 @@ def test_older_markdown_reflows_once_on_open_and_protects_marks(tmp_path, monkey
                 (doc, doc + ".markdown", st.encode(view)),
             )
             con.execute("INSERT INTO pages VALUES(?,1,'OldLayout','[]')", (doc,))
-            con.execute("INSERT INTO layouts VALUES(?,1,0,'[]','[]')", (doc,))
+            con.execute("INSERT INTO layouts(doc,p,visual,blocks,extra) VALUES(?,1,0,'[]','[]')", (doc,))
             con.execute("INSERT INTO outlines VALUES(?,'[]',0)", (doc,))
         con.execute("INSERT INTO threads VALUES('t','marked','{}','saved','tab',42)")
     old_pages = {doc: st.path(doc).read_bytes() for doc in ("math", "plain", "marked", "same_layout")}

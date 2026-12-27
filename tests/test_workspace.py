@@ -126,6 +126,33 @@ def test_edit_synced_original_and_reopen_revision(client, tmp_path, library):
     assert preview(client, base)["workspace"]["roots"] == []
 
 
+def test_delete_branch_while_reloading_approved_edit(client, tmp_path, monkeypatch):
+    path, doc = sync_doc(client, tmp_path / "docs")
+    base = "/api/docs/" + doc
+    main = client.post(base + "/ask", json={"origin": REQUEST["origin"], "q": "main"}).json()
+    branch = client.post(f"{base}/tabs/{main['tab']}/fork/{main['answer']}").json()["tab"]
+    req = dict(q=REQUEST["q"], mode="live", scope="search", tab=branch, parent=main["answer"])
+    req["confirm"] = client.post(base + "/preview", json=req).raise_for_status().json()["confirm"]
+    tip = client.post(base + "/ask", json=req).raise_for_status().json()["answer"]
+    reply = client.get(base).json()["threads"][0]["messages"][-1]
+    (edit,) = reply["trace"]["work"]["edits"]
+    worker = app.state.directories
+    reload_file = worker.reload_file
+
+    def after_publish(*args):
+        assert path.read_text() == "# file-revised\n"
+        client.delete(f"{base}/tabs/{branch}", params={"tip": tip}).raise_for_status()
+        return reload_file(*args)
+
+    monkeypatch.setattr(worker, "reload_file", after_publish)
+    result = client.post("/api/edits/" + edit["id"], json={"action": "overwrite"})
+    assert result.status_code == 200, result.text
+    applied = result.json()
+    assert applied["edits"][0]["status"] == "applied"
+    assert applied["files"][0]["id"] != doc
+    assert len(client.get(base).json()["threads"][0]["tabs"]) == 1
+
+
 @pytest.mark.parametrize("change", ["none", "modify", "replace", "symlink", "unlink", "hardlink"])
 def test_discard_and_conflicts_leave_original_alone(client, tmp_path, change):
     path, doc = sync_doc(client, tmp_path / "docs")

@@ -890,8 +890,10 @@ button[aria-expanded="true"]:not(.primary) {
 }
 .branch-tab {
   flex: none;
+  display: flex;
+  align-items: center;
 }
-#branchTabs button {
+#branchTabs [role="tab"] {
   flex: none;
   border-radius: 0;
   position: relative;
@@ -901,6 +903,18 @@ button[aria-expanded="true"]:not(.primary) {
   color: var(--sub);
   font-size: 13px;
 }
+#branchTabs [role="tab"]:not(:only-child) {
+  padding-right: 5px;
+}
+.close-branch {
+  width: 25px;
+  height: 26px;
+  margin-right: 6px;
+  color: var(--sub);
+}
+.close-branch:hover:enabled {
+  color: var(--error);
+}
 #branchTabs button:focus-visible {
   outline-offset: -3px;
 }
@@ -908,7 +922,7 @@ button[aria-expanded="true"]:not(.primary) {
   font-weight: 650;
   color: var(--accent);
 }
-#branchTabs [aria-selected="true"]::after {
+.branch-tab:has([aria-selected="true"])::after {
   position: absolute;
   bottom: 0;
   left: 5px;
@@ -916,6 +930,7 @@ button[aria-expanded="true"]:not(.primary) {
   height: 2px;
   background: var(--primary);
   content: "";
+  pointer-events: none;
 }
 #branchTabs .unsent {
   height: 5px;

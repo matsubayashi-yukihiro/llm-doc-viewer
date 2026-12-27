@@ -1,5 +1,5 @@
-import { useCallback, useRef, useState, type MouseEvent } from "react"
-import { GitBranch, LoaderCircle } from "lucide-react"
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react"
+import { GitBranch, LoaderCircle, X } from "lucide-react"
 import { tabLabel, type Tab } from "./api"
 import { selectedMathText } from "./ChatMath"
 import { moved, savedIds, TabStrip } from "./TabStrip"
@@ -71,12 +71,16 @@ export function BranchTabs<T extends Pick<Tab, "id" | "label" | "number">>({
   items,
   active,
   onSelect,
+  onClose,
+  disabled,
   status,
 }: {
   thread: string
   items: T[]
   active: string
   onSelect: (tab: T) => void
+  onClose: (tab: T) => void
+  disabled?: boolean
   status?: (tab: T) => "sending" | "answered" | "error" | undefined
 }) {
   // Branch numbers and parent links belong to the conversation. Only the
@@ -90,13 +94,42 @@ export function BranchTabs<T extends Pick<Tab, "id" | "label" | "number">>({
     if (tab) tabs.push(tab)
     remaining.delete(id)
   }
+  const missing = tabs.length < order.length
   tabs.push(...remaining.values())
+  useEffect(() => {
+    if (!missing) return
+    // Library drafts can reuse the number of a deleted branch.
+    const next = tabs.map((tab) => tab.id)
+    setOrder(next)
+    localStorage.setItem(key, JSON.stringify(next))
+  }, [missing, key, items])
+  const canClose = (tab: T) => !!tab.number && !disabled && status?.(tab) !== "sending"
+  function close(tab: T) {
+    if (tab.label && !confirm(
+      `「${tabLabel(tab)}」を削除しますか？\nこの分岐の質問と回答は履歴から削除され、元に戻せません。`,
+    )) return
+    onClose(tab)
+  }
   return (
     <TabStrip
       id="branchTabs"
       items={tabs}
       active={active}
       select={onSelect}
+      close={close}
+      canClose={canClose}
+      actions={(tab) => !!tab.number && (
+        <button
+          type="button"
+          className="close-branch"
+          title={status?.(tab) === "sending" ? "回答待ちの分岐は削除できません" : "分岐を削除"}
+          aria-label={tabLabel(tab) + " を削除"}
+          disabled={!canClose(tab)}
+          onClick={() => close(tab)}
+        >
+          <X />
+        </button>
+      )}
       title={(tab) => tab.label || "未送信"}
       move={(from, to) => {
         const next = moved(tabs.map((t) => t.id), from, to)

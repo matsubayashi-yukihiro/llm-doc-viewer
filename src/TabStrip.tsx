@@ -24,6 +24,13 @@ export function moved(ids: string[], from: string, to: string) {
 }
 
 type Item = { id: string; pinned?: boolean }
+
+// Windows can start autoscrolling on press. Linux can paste the selection
+// into the focused composer on release, even when auxclick is cancelled.
+function preventMiddleDefault(event: React.MouseEvent) {
+  if (event.button === 1) event.preventDefault()
+}
+
 type Props<T extends Item> = {
   id: "documentTabs" | "branchTabs"
   items: T[]
@@ -34,7 +41,8 @@ type Props<T extends Item> = {
   actions?: (tab: T, current: boolean) => ReactNode
   title: (tab: T) => string
   rename?: (tab: T) => void
-  close?: (id: string) => void
+  close?: (tab: T) => void
+  canClose?: (tab: T) => boolean
   menu?: (tab: T, x: number, y: number) => void
   home?: () => void
 }
@@ -50,6 +58,7 @@ export function TabStrip<T extends Item>({
   title,
   rename,
   close,
+  canClose,
   menu,
   home,
 }: Props<T>) {
@@ -169,6 +178,7 @@ export function TabStrip<T extends Item>({
       >
         {items.map((item, i) => {
           const current = item.id === active
+          const closable = close && !item.pinned && (!canClose || canClose(item))
           const direction = i < from ? "before" : "after"
           return (
             <div
@@ -177,8 +187,12 @@ export function TabStrip<T extends Item>({
               className={documents ? "document-tab" : "branch-tab"}
               data-dragging={item.id === dragging || undefined}
               data-drop={item.id === target ? direction : undefined}
+              onMouseDown={preventMiddleDefault}
+              onMouseUp={preventMiddleDefault}
               onAuxClick={(e) => {
-                if (e.button === 1) close?.(item.id)
+                if (e.button !== 1) return
+                e.preventDefault()
+                if (closable) close(item)
               }}
               onContextMenu={(e) => {
                 if (!menu) return
@@ -215,12 +229,14 @@ export function TabStrip<T extends Item>({
                   } else if (e.key === "F2" && rename) {
                     e.preventDefault()
                     rename(item)
-                  } else if (e.key === "Delete" && close && !item.pinned) {
+                  } else if (e.key === "Delete" && closable) {
                     e.preventDefault()
-                    const next = tabs()[i + 1 < n ? i + 1 : i - 1]
-                    if (next) next.focus()
-                    else if (home) document.getElementById("libraryTab")?.focus()
-                    close(item.id)
+                    if (documents) {
+                      const next = tabs()[i + 1 < n ? i + 1 : i - 1]
+                      if (next) next.focus()
+                      else if (home) document.getElementById("libraryTab")?.focus()
+                    }
+                    close(item)
                   } else if (step || e.key === "Home" || e.key === "End") {
                     e.preventDefault()
                     if (home && (e.key === "Home" || i + step < 0 || i + step >= n)) {

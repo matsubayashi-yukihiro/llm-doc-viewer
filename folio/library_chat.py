@@ -548,6 +548,28 @@ def threads():
         return sorted(groups.values(), key=lambda t: t["updated"], reverse=True)
 
 
+@router.delete("/threads/{thread}")
+def delete_branch(thread: str, tip: str):
+    with st.deleting_branch(thread, library=True) as con:
+        if not con.execute("SELECT 1 FROM library_forks WHERE thread=?", (thread,)).fetchone():
+            raise HTTPException(409, "削除できるのは分岐だけです。")
+        last = st.one(
+            con, "SELECT id FROM library_turns WHERE thread=? ORDER BY rowid DESC LIMIT 1", thread
+        )
+        if last["id"] != tip:
+            raise HTTPException(409, "分岐が更新されました。履歴から開き直してください。")
+        if con.execute(
+            """SELECT 1 FROM library_forks f JOIN library_turns t ON t.id=f.parent
+               WHERE t.thread=?""",
+            (thread,),
+        ).fetchone():
+            raise HTTPException(409, "この分岐の発言から作った分岐を先に削除してください。")
+        con.execute("DELETE FROM library_forks WHERE thread=?", (thread,))
+        st.delete_branch_messages(con, thread, library=True)
+        con.execute("DELETE FROM library_threads WHERE id=?", (thread,))
+    return True
+
+
 @router.get("/threads/{thread}")
 def turns(thread: str):
     with st.db() as con:

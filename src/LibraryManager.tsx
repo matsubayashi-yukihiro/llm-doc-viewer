@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import {
   Archive,
   ArrowUpDown,
@@ -251,6 +251,7 @@ export function QuickOpen({
 type Props = Common & ModelControls & {
   active: boolean
   openTabs: { id: string; folderIds: string[] }[]
+  lastReadId?: string
   folder: string
   setFolder: (folder: string) => void
   reload: () => Promise<Library>
@@ -472,6 +473,19 @@ export function LibraryManager(props: Props) {
   const levels = Array.from({ length: Math.max(5, maxLevel) }, (_, i) => i + 1)
   if (depth !== "all" && depth > levels.length) levels.push(depth)
   const [drawer, setDrawer] = useState(false)
+  // The sidebar remounts when returning from a reader. Reveal the deepest
+  // rendered folder without changing the user's selection or expanding a branch.
+  useLayoutEffect(() => {
+    if (!active) return
+    const tab = props.openTabs.find((t) => t.id === props.lastReadId) ?? props.openTabs[0]
+    for (const id of tab?.folderIds ?? []) {
+      const row = document.getElementById("folder-" + id)
+      if (row) {
+        row.scrollIntoView({ block: "nearest" })
+        break
+      }
+    }
+  }, [active, drawer])
   const [chat, setChat] = useState(false)
   const [drag, setDrag] = useState<string>()
   const [over, setOver] = useState<string>()
@@ -595,7 +609,7 @@ export function LibraryManager(props: Props) {
         <li key={f.id}>
           <div
             className="folder-row"
-            style={{ paddingLeft: Math.min(f.level - 1, 5) * 13 }}
+            style={{ paddingLeft: `calc(${Math.min(f.level - 1, 5)} * var(--folder-indent))` }}
             data-active={folder === f.id}
             {...target(f.id)}
           >
@@ -611,6 +625,7 @@ export function LibraryManager(props: Props) {
             )}
             <button
               className="folder-name"
+              id={"folder-" + f.id}
               title={f.path}
               {...tabPath(f.id)}
               aria-current={folder === f.id ? "location" : undefined}

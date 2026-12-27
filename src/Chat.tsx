@@ -32,6 +32,7 @@ import {
   SectionChoice,
   type Section,
   tabLabel,
+  type Tab,
   type Data,
   type Thread,
   type Message,
@@ -318,12 +319,12 @@ export function Chat({
   const lastTrace = path.at(-1)?.trace
   const fileReader = live && config.provider === "codex"
   const defaultScope = lastTrace?.scope || (origin?.type === "doc" && !fileReader ? "all" : "search")
-  const saved = inputs[key] || fresh(defaultScope)
+  const saved = inputs[owner] || fresh(defaultScope)
   // Switching to Codex in a draft should use its file reader until the user
   // selects a scope or a section. Keep the question and references intact.
   const input = draft && saved.reset === undefined ? { ...saved, scope: defaultScope } : saved
   const patch = (part: Partial<Input>) =>
-    setInputs((s) => ({ ...s, [key]: { ...(s[key] || fresh(defaultScope)), ...part } }))
+    setInputs((s) => ({ ...s, [owner]: { ...(s[owner] || fresh(defaultScope)), ...part } }))
   const [pendingChoices, setChoices] = useState<{ owner: string; message: string; sections: Section[] }>()
   const choices = pendingChoices?.owner === owner ? pendingChoices : undefined
   const activeTarget = !input.reset && lastTrace?.target
@@ -342,7 +343,6 @@ export function Chat({
   const busy = working || !!sending
   const pending = sending?.owner === owner ? sending : undefined
   const interrupted = input.interrupted?.owner === owner ? input.interrupted : undefined
-  const inputText = pending ? "" : input.text
   const [error, setError] = useState("")
   const [reply, setReply] = useState<Target>()
   const [filter, setFilter] = useState("")
@@ -366,8 +366,8 @@ export function Chat({
     if (!question.current) return
     const el = question.current
     el.style.height = "auto"
-    if (inputText) el.style.height = el.scrollHeight + "px"
-  }, [inputText, key, hidden, active])
+    if (input.text) el.style.height = el.scrollHeight + "px"
+  }, [input.text, owner, hidden, active])
   useLayoutEffect(follow, [interrupted])
   useLayoutEffect(() => {
     if (!active || hidden) return
@@ -384,7 +384,14 @@ export function Chat({
   useLayoutEffect(() => {
     if (!draft) return
     setError("")
-    setInputs((s) => ({ ...s, draft: { ...fresh(defaultScope), text: draft.prompt } }))
+    setInputs((s) => {
+      const next = { ...s }
+      // An earlier draft can still be waiting for its first reply and tab ID.
+      for (const id in next)
+        if (id.startsWith("draft-") && id !== sending?.owner) delete next[id]
+      next[owner] = { ...fresh(defaultScope), text: draft.prompt }
+      return next
+    })
   }, [draft?.id])
   useEffect(() => {
     if (!focus) return
@@ -437,24 +444,37 @@ export function Chat({
       await refresh(t)
     }, "branch")
   }
-  function cancelBranch() {
-    if (draft) {
-      cancel()
+  function deleteBranch(branch: Tab) {
+    const { id, tip } = branch
+    if (!branch.number || sending?.owner === id) return
+    const cited = Object.entries(inputs).some(([key, value]) => {
+      if (key === id || (key.startsWith("draft-") && key !== sending?.owner)) return false
+      return value.refs.some((ref) => byId.get(ref)?.tab === id)
+    })
+    if (cited) {
+      report("ほかの下書きでこの分岐の発言を引用しています。先に引用を解除してください。")
       return
     }
-    if (tab && !tab.label && !pending)
-      void run(async () => {
-        const target = await api<Target>(base + "/tabs/" + tab.id, undefined, "DELETE")
-        await refresh(target)
-      }, "branch")
+    void run(async () => {
+      await api(base + "/tabs/" + id + "?tip=" + tip, undefined, "DELETE")
+      await refresh()
+      delete scroll.current[id]
+      setInputs(({ [id]: _, ...rest }) => rest)
+      setReply((value) => value?.tab === id ? undefined : value)
+      setReview((value) => value?.owner === id ? undefined : value)
+      setChoices((value) => value?.owner === id ? undefined : value)
+    }, "branch")
   }
   async function send(req: Ask, reviewed?: Plan) {
     const progress = pendingAnswer(req.q, req.mode === "live", "送信内容を準備しています…")
     const { signal } = progress.controller
     delete scroll.current[key]
     setSending({ ...progress, owner })
+    // The user may already have edited the text while a preview was loading.
+    if (input.text.trim() === req.q) patch({ text: "" })
     setReview(undefined)
     let target: Target | undefined
+    let completed = false
     try {
       // Bind one-click sends to the same source snapshot as an explicit preview.
       let confirm = reviewed?.confirm
@@ -493,7 +513,25 @@ export function Chat({
       if (draft && scroll.current[key] !== undefined) scroll.current[target.tab] = scroll.current[key]
       await refresh(target)
       const { tab } = target
-      setInputs((s) => ({ ...s, [tab]: fresh(req.scope) }))
+      completed = true
+      // Consume only the options used for this send. Edits made while waiting
+      // belong to the next question, including when a draft receives its tab ID.
+      setInputs((s) => {
+        const { [owner]: followUp, ...rest } = s
+        const next = fresh(req.scope)
+        if (followUp) {
+          next.text = followUp.text
+          if (followUp.refs !== req.refs) next.refs = followUp.refs
+          if (followUp.omit !== req.omit) next.omit = followUp.omit
+          if (followUp.scope !== input.scope || followUp.reset !== input.reset ||
+              followUp.section !== input.section) {
+            next.scope = followUp.scope
+            next.reset = followUp.reset
+            next.section = followUp.section
+          }
+        }
+        return { ...rest, [tab]: next }
+      })
       setReply(target)
     } catch (e) {
       const partial = !target && progress.partial()
@@ -501,6 +539,12 @@ export function Chat({
       if (target || !signal.aborted) throw e
       if (!partial) report("回答を中止しました。")
     } finally {
+      if (!completed) {
+        setInputs((s) => {
+          if (!s[owner] || s[owner].text) return s
+          return { ...s, [owner]: { ...s[owner], text: input.text } }
+        })
+      }
       setSending(undefined)
     }
   }
@@ -676,6 +720,8 @@ export function Chat({
           active={current.active}
           status={(t) => sending?.owner === t.id ? "sending" : undefined}
           onSelect={(t) => select(current, t.id)}
+          onClose={deleteBranch}
+          disabled={working}
         />
       )}
       <div
@@ -820,7 +866,13 @@ export function Chat({
                   <span>この発言から分岐</span>
                 )}
                 {(thread || !draft) && (
-                  <Icon name={X} id="cancel" title="取り消す" disabled={working || !!pending} action={cancelBranch} />
+                  <Icon
+                    name={X}
+                    id="cancel"
+                    title="取り消す"
+                    disabled={working || !!pending}
+                    action={() => draft ? cancel() : tab && deleteBranch(tab)}
+                  />
                 )}
               </div>
             )}
@@ -842,8 +894,7 @@ export function Chat({
               rows={1}
               aria-label="質問を入力"
               placeholder={fileReader && canTarget ? "質問やファイルの修正を依頼…" : "質問を入力…"}
-              value={inputText}
-              disabled={!!pending}
+              value={input.text}
               onChange={(e) => patch({ text: e.target.value })}
               onKeyDown={(e) => {
                 if (

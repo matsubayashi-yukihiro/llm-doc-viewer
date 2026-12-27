@@ -246,6 +246,8 @@
   color: var(--secondary);
 }
 .folder-tree {
+  /* Leave room for the name, tab marker and count even after five indents. */
+  --folder-indent: clamp(4px, (100% - 140px) / 5, 13px);
   flex: 1;
   overflow-y: auto;
   scrollbar-width: thin;
@@ -275,7 +277,8 @@
   width: 100%;
 }
 .folder-row .folder-name {
-  padding: 9px 10px 9px 23px;
+  gap: 6px;
+  padding: 9px 7px 9px 23px;
 }
 .folder-name small {
   margin-left: auto;
@@ -283,19 +286,36 @@
   color: inherit;
   opacity: 0.84;
 }
-.folder-name[data-tab-path]:not([aria-current]),
 .document-tab:has([data-in-folder]),
 .catalog-file[data-open-tab] {
   color: var(--success);
   background: color-mix(in srgb, var(--success) 8%, transparent);
 }
-.folder-name[data-tab-path]:not([aria-current]):hover,
 .document-tab:has([data-in-folder]):hover,
 .catalog-file[data-open-tab]:not([data-selected="true"]):hover {
   background: color-mix(in srgb, var(--success) 15%, transparent);
 }
+.folder-name[aria-current],
+.folder-row[data-active="true"] {
+  color: var(--accent);
+  background: var(--tint);
+  font-weight: 600;
+}
+.folder-name[data-tab-path] {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 13%, var(--panel));
+  box-shadow: inset 3px 0 var(--success);
+  font-weight: 600;
+}
+.folder-name[data-tab-path]:hover {
+  background: color-mix(in srgb, var(--success) 19%, var(--panel));
+}
+.folder-name[data-tab-path][aria-current] {
+  box-shadow: inset 3px 0 var(--success), inset 0 0 0 2px var(--accent);
+}
 .folder-name[data-tab-path] small {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   opacity: 1;
@@ -308,6 +328,12 @@
   border: 1.5px solid var(--success);
   border-radius: 50%;
 }
+.folder-name[data-tab-path] small::before {
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  border-width: 2px;
+}
 .folder-name[data-tab-path="direct"] small::before,
 .catalog-file[data-open-tab] .file-data > span::before {
   background: var(--success);
@@ -316,12 +342,6 @@
   display: inline-block;
   vertical-align: 0.1em;
   margin-right: 6px;
-}
-.folder-name[aria-current],
-.folder-row[data-active="true"] {
-  color: var(--accent);
-  background: var(--tint);
-  font-weight: 600;
 }
 .folder-name:focus-visible {
   outline-offset: -2px;

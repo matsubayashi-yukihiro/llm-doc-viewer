@@ -104,7 +104,11 @@ type LibraryTab = {
 function emptyTab(number = 0): LibraryTab {
   return { id: String(number), number, label: "", turns: [], task: "auto", text: "" }
 }
-const getTurns = (id: string) => api<Turn[]>("library/threads/" + id)
+async function getTurns(id: string) {
+  const turns = await api<Turn[]>("library/threads/" + id)
+  if (!turns.length) throw Error("会話が削除されました。履歴から開き直してください。")
+  return turns
+}
 
 type Context = ModelControls & {
   active: boolean
@@ -291,6 +295,7 @@ export function LibraryChat({
   const { config } = choices
   const [tabs, setTabs] = useState(() => [emptyTab()])
   const [selected, setSelected] = useState("0")
+  const [deleting, setDeleting] = useState(false)
   const tab = tabs.find((t) => t.id === selected)!
   const { text, task, thread, turns, pending, interrupted, error } = tab
   const root = tabs[0].thread
@@ -304,7 +309,7 @@ export function LibraryChat({
   const input = useRef<HTMLTextAreaElement>(null)
   const openingBranch = useRef<string>(undefined)
   const { attachFeed, scroll, restore, follow } = useBranchFeed(selected)
-  const busy = !!pending
+  const busy = !!pending || deleting
   const sending = tabs.some((t) => t.pending)
   const unread = tabs.some((t) => t.unread)
   const failed = tabs.some((t) => t.error)
@@ -328,6 +333,7 @@ export function LibraryChat({
     if (dialog === "new") {
       close()
       show(true)
+      if (deleting) return report("分岐の削除中です。")
       if (sending) return report("回答を待ってから新しい会話を始めてください。")
       openConversation([emptyTab()])
       requestAnimationFrame(() => input.current?.focus())
@@ -359,6 +365,7 @@ export function LibraryChat({
     }
   }, [selected, active, shown])
   function newBranch(index: number, fork: "question" | "answer", text = "") {
+    if (deleting) return
     const next = emptyTab(tabs.at(-1)!.number + 1)
     next.source = selected
     next.turns = turns.slice(0, index + 1)
@@ -377,10 +384,30 @@ export function LibraryChat({
     const text = branchSelection(event)
     if (text) newBranch(index, fork, text)
   }
-  function cancelBranch() {
-    delete scroll.current[selected]
-    setTabs((list) => list.filter((t) => t.id !== selected))
-    setSelected(tabs.find((t) => t.id === tab.source)?.id ?? tabs[0].id)
+  async function deleteBranch(branch: LibraryTab) {
+    if (!branch.number || branch.pending || deleting) return
+    const { id, thread, source } = branch
+    if (thread) {
+      // Unsent library forks exist only in this window.
+      if (tabs.some((t) => t.fork && t.source === id)) {
+        report("この分岐から作った未送信の分岐を先に取り消してください。")
+        return
+      }
+      setDeleting(true)
+      try {
+        await api("library/threads/" + thread + "?tip=" + branch.turns.at(-1)!.id, undefined, "DELETE")
+      } catch (e) {
+        report((e as Error).message)
+        return
+      } finally {
+        setDeleting(false)
+      }
+    }
+    delete scroll.current[id]
+    setTabs((list) => list.filter((t) => t.id !== id).map((t) =>
+      t.source === id ? { ...t, source } : t
+    ))
+    setSelected((current) => current === id ? source ?? tabs[0].id : current)
   }
   async function send() {
     const q = text.trim()
@@ -388,9 +415,10 @@ export function LibraryChat({
     setPreview(false)
     const progress = pendingAnswer(q, live, "対象を確認しています…")
     const { signal } = progress.controller
-    patch({ pending: progress, error: undefined })
+    patch({ pending: progress, text: "", error: undefined })
     delete scroll.current[selected]
     let completed = false
+    let retryText = text
     try {
       const result = await streamed<{ thread: string; created: boolean }>(
         "library/ask",
@@ -423,10 +451,10 @@ export function LibraryChat({
         label: tab.label || q,
         fork: undefined,
         interrupted: undefined,
-        text: "",
         task: "auto",
         unread: true,
       })
+      retryText = ""
       if (result.created) await reload()
     } catch (e) {
       const partial = !completed && progress.partial()
@@ -434,7 +462,9 @@ export function LibraryChat({
       if (completed || !signal.aborted) patch({ error: (e as Error).message })
       else if (!partial) report("処理の中止を依頼しました。完了済みの回答は履歴に残ります。")
     } finally {
-      patch({ pending: undefined })
+      setTabs((list) => list.map((t) => t.id === selected
+        ? { ...t, pending: undefined, text: t.text || retryText }
+        : t))
     }
   }
   function suggest(mode: Task, value: string) {
@@ -477,6 +507,8 @@ export function LibraryChat({
             active={selected}
             status={(t) => t.pending ? "sending" : t.error ? "error" : t.unread ? "answered" : undefined}
             onSelect={(t) => setSelected(t.id)}
+            onClose={deleteBranch}
+            disabled={deleting}
           />
         )}
         <div
@@ -601,7 +633,7 @@ export function LibraryChat({
                       </button>
                     ))}
                   <div className="msg-actions">
-                    <button className="fork" onClick={() => newBranch(index, "answer")}>
+                    <button className="fork" disabled={deleting} onClick={() => newBranch(index, "answer")}>
                       <GitBranch />
                       ここから分岐
                     </button>
@@ -647,7 +679,7 @@ export function LibraryChat({
             {tab.fork && (
               <div className="branch-bar">
                 <span>この発言から分岐</span>
-                <Icon name={X} title="取り消す" action={cancelBranch} disabled={busy} />
+                <Icon name={X} title="取り消す" action={() => deleteBranch(tab)} disabled={busy} />
               </div>
             )}
             <textarea
@@ -657,8 +689,7 @@ export function LibraryChat({
               placeholder={codex ? "文書を探す、検算やグラフ作成を依頼…" : "整理、レビュー、教材の作成を依頼…"}
               rows={3}
               maxLength={12000}
-              disabled={busy}
-              value={busy ? "" : text}
+              value={text}
               onChange={(e) => patch({ text: e.target.value })}
               onKeyDown={(e) => {
                 if (
@@ -774,7 +805,7 @@ export function LibraryChat({
               {history.map((t) => (
                 <button
                   key={t.id}
-                  disabled={sending}
+                  disabled={sending || deleting}
                   aria-pressed={t.id === root}
                   onClick={async () => {
                     try {

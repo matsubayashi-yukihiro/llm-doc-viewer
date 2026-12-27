@@ -433,17 +433,17 @@ function Workspace({
     if (target?.answer && fresh.threads.some((t) =>
       t.messages.some((m) => m.id === target.answer && m.trace.work?.files.length),
     )) void reload().catch((err) => report(err.message))
-    // Switching documents leaves the originating conversation selected.
-    // An explicit choice within this document takes precedence over a late reply.
-    if (target?.answer && selection.current !== revision) {
+    // A background delete or late reply must not switch to a different
+    // window's selection. Only fall back when the local branch is gone.
+    if (!target || (target.answer && selection.current !== revision)) {
       change((prev) => {
-        const branch = prev.threads.find((t) => t.id === target.thread)?.active
-        if (!branch) return fresh
+        const selected = new Map(prev.threads.map((t) => [t.id, t.active]))
         return {
           ...fresh,
-          threads: fresh.threads.map((t) =>
-            t.id === target.thread ? { ...t, active: branch } : t,
-          ),
+          threads: fresh.threads.map((t) => {
+            const branch = selected.get(t.id)
+            return branch && t.tabs.some((tab) => tab.id === branch) ? { ...t, active: branch } : t
+          }),
         }
       })
       return
@@ -809,6 +809,7 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
       <LibraryManager
         active={!documents.active}
         openTabs={documents.visible}
+        lastReadId={documents.readers[0]}
         library={library}
         folder={folder}
         setFolder={setFolder}
@@ -860,6 +861,7 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
             <li>
               複数のファイルは上部の文書タブで切り替えます。別の文書を読んでいる間も回答を続けます。
               文書タブと会話の分岐タブはドラッグ、または Shift + ← / → で並べ替えられます。
+              分岐タブの × か中クリックで分岐を削除できます。送信済みの場合は確認後に履歴からも削除されます。
             </li>
             <li>
               タブ数のボタンか Ctrl / ⌘ + K で文書タブを検索し、固定や開き直しができます。

@@ -218,8 +218,12 @@ def decide(key: str, body: Decision, request: Request):
                     f"保存しましたが、{link['relative']} の新版を取り込めません。同期元を確認してください。"
                 )
         with st.db(True) as con:
-            trace = answer(con, table, owner)
-            work = trace["work"]
+            # Another window can delete the branch while the published file
+            # is reimported. Still return the successful write and new files.
+            current = con.execute(f"SELECT trace FROM {table} WHERE id=?", (owner,)).fetchone()
+            if current:
+                trace = json.loads(current[0])
+                work = trace["work"]
             work["warnings"].extend(warnings)
             # Approving text and images separately can archive an intermediate
             # edition already linked from this answer.
@@ -234,5 +238,6 @@ def decide(key: str, body: Decision, request: Request):
             for file in files:
                 if file not in work["files"]:
                     work["files"].append(file)
-            update(con, table, owner, trace)
+            if current:
+                update(con, table, owner, trace)
     return work

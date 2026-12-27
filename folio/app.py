@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -50,10 +50,8 @@ async def lifespan(app):
     jobs = app.state.jobs = queue.Queue()
     stop = threading.Event()
     with db() as con:
-        for d in con.execute("""SELECT id FROM documents WHERE NOT EXISTS
-                             (SELECT 1 FROM outlines WHERE doc=id) OR total>
-                             (SELECT count(*) FROM pages WHERE doc=id) ORDER BY opened DESC"""):
-            jobs.put(d[0])
+        for doc in st.pending_indexes(con):
+            jobs.put(doc)
     thread = threading.Thread(target=worker, args=(jobs, stop), daemon=True)
     thread.start()
     sync = app.state.directories = directories.Worker(jobs)
@@ -388,15 +386,32 @@ def branch(doc: str, tab: str, mid: str):
 
 
 @app.delete("/api/docs/{doc}/tabs/{tab}")
-def cancel(doc: str, tab: str):
-    with db(True) as con:
+def delete_branch(doc: str, tab: str, tip: str | None = None):
+    with st.deleting_branch(tab) as con:
         t = find_tab(con, doc, tab)
-        if t["number"] == 0 or t["fork"] != t["tip"]:
-            raise HTTPException(409, "送信済みのタブは取り消せません。")
+        if t["number"] == 0:
+            raise HTTPException(409, "メインは削除できません。")
+        # A cancellation without a tip is valid only for an unsent fork.
+        if t["tip"] != (tip or t["fork"]):
+            raise HTTPException(409, "分岐が更新されました。再読み込みしてから削除してください。")
+        if con.execute(
+            "SELECT 1 FROM tabs b JOIN messages m ON m.id=b.fork WHERE m.tab=?", (tab,)
+        ).fetchone():
+            raise HTTPException(409, "この分岐の発言から作った分岐を先に削除してください。")
+        if con.execute(
+            """SELECT 1 FROM refs r JOIN messages m ON m.id=r.target
+               JOIN messages other ON other.id=r.message WHERE m.tab=? AND other.tab<>?""",
+            (tab, tab),
+        ).fetchone():
+            raise HTTPException(409, "ほかの会話や分岐で引用されている発言があるため削除できません。")
+        # A fork made from an inherited message can still return to its source.
+        con.execute("UPDATE tabs SET source=? WHERE source=?", (t["source"], tab))
         con.execute("DELETE FROM tabs WHERE id=?", (tab,))
+        st.delete_branch_messages(con, tab)
         target = one(
             con,
-            "SELECT id FROM tabs WHERE thread=? ORDER BY (id=?) DESC,number LIMIT 1",
+            """SELECT b.id FROM tabs b JOIN threads t ON t.id=b.thread
+               WHERE b.thread=? ORDER BY (b.id=t.active) DESC,(b.id=?) DESC,b.number LIMIT 1""",
             t["thread"],
             t["source"],
         )
@@ -421,8 +436,19 @@ def preview(doc: str, req: Question):
     return {**body, "confirm": token}
 
 
+# Request-scoped dependencies also cover streaming, including save and cancellation.
+def document_question(req: Question):
+    with st.pending_answer(req.tab, *req.refs):
+        yield req
+
+
+def library_question(req: library_chat.Question):
+    with st.pending_answer(req.thread, req.parent):
+        yield req
+
+
 @app.post("/api/docs/{doc}/ask")
-def ask(doc: str, req: Question, request: Request):
+def ask(doc: str, request: Request, req: Question = Depends(document_question)):
     config = llm.config()
     frozen = None
     if req.mode == "live":
@@ -454,7 +480,7 @@ def ask(doc: str, req: Question, request: Request):
 
 
 @app.post("/api/library/ask")
-def ask_library(req: library_chat.Question, request: Request):
+def ask_library(request: Request, req: library_chat.Question = Depends(library_question)):
     prepared = library_chat.prepare(req)
     body, files, _ = prepared
     if body["provider"] == "codex" and req.task in ("auto", "review", "search"):
@@ -530,6 +556,11 @@ def save_answer(doc, req, body, answer, model):
     with db(True) as con:
         # Never overwrite an existing tip if another window sent during inference.
         resolve(con, doc, req)
+        if any(
+            not con.execute("SELECT 1 FROM messages WHERE id=?", (ref,)).fetchone()
+            for ref in trace["refs"]
+        ):
+            raise HTTPException(409, "回答待ちの間に引用元の分岐が削除されました。")
         tab = req.tab or uid()
         if req.tab:
             thread = find_tab(con, doc, tab)["thread"]

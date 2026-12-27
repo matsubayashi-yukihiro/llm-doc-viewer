@@ -30,7 +30,8 @@ const labels = {
   error: "エラー",
 }
 export type Activity = keyof typeof labels
-export type OpenDocument = (file: FileInfo, focus?: boolean, start?: Position) => void
+type TabFile = FileInfo & Partial<Pick<Library["docs"][number], "folder" | "archived">>
+export type OpenDocument = (file: TabFile, focus?: boolean, start?: Position) => void
 
 export function fileClicks(open: (focus: boolean) => void) {
   return {
@@ -47,7 +48,7 @@ export function fileClicks(open: (focus: boolean) => void) {
   }
 }
 
-type DocumentTab = FileInfo & { activity?: Activity; start?: Position }
+type DocumentTab = TabFile & { activity?: Activity; start?: Position }
 type Session = {
   // Keep mounted panels in creation order, even when their labels move.
   tabs: DocumentTab[]
@@ -134,16 +135,19 @@ export function useDocumentTabs({ docs, folders }: Library) {
   // New tabs can precede the library refresh during a multi-file import.
   const byId = new Map(tabs.map((t) => [t.id, { ...t, name: files.get(t.id)?.name ?? t.name }]))
   const visible = order.map((id, i) => {
-    const file = files.get(id)
+    // Keep the listing's location while an older file is being looked up.
+    // A refreshed catalog takes precedence after moves and syncs.
+    const tab = byId.get(id)!
+    const file = files.get(id) ?? tab
     // Both the folder tree and the tab strip use the same path, innermost first.
     const folderIds: string[] = []
-    let folderId = file && (file.archived ? "archive" : file.folder ?? "")
+    let folderId = file.archived ? "archive" : file.folder === null ? "" : file.folder
     while (folderId !== undefined) {
       folderIds.push(folderId)
       folderId = locations.get(folderId)?.parent ?? undefined
     }
     const path = locations.get(folderIds[0])?.path
-    return { ...byId.get(id)!, pinned: i < pinned, folderIds, path }
+    return { ...tab, pinned: i < pinned, folderIds, path }
   })
   const closed = recent.map(({ id }) => byId.get(id)!)
   const selected = byId.get(active)
@@ -156,7 +160,8 @@ export function useDocumentTabs({ docs, folders }: Library) {
     document.title = `${selected?.name ?? "文書管理"} — ${appName}`
   }, [active, selected?.name])
 
-  function open({ id, name, format, extension, total }: FileInfo, focus = true, start?: Position) {
+  function open(file: TabFile, focus = true, start?: Position) {
+    const { id, name, format, extension, total, folder, archived } = file
     setSession((s) => {
       // The empty ID is the library tab, also when no documents are open yet.
       const active = focus ? id : s.active
@@ -171,7 +176,7 @@ export function useDocumentTabs({ docs, folders }: Library) {
           recent: s.recent.filter((t) => t.id !== id),
           tabs: s.tabs.some((t) => t.id === id)
             ? s.tabs
-            : [...s.tabs, { id, name, format, extension, total, start }],
+            : [...s.tabs, { id, name, format, extension, total, folder, archived, start }],
         },
         active,
       )
@@ -477,7 +482,7 @@ export function DocumentTabs({
             active={active}
             select={open}
             home={documents.manage}
-            close={close}
+            close={(tab) => close(tab.id)}
             rename={rename}
             title={title}
             move={move}

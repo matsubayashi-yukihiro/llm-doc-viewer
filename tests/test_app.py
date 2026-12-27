@@ -118,6 +118,74 @@ def test_manual_isolation(client, tmp_path):
     assert c.get(other).json()["threads"] == []
 
 
+def test_delete_branch_preserves_other_tabs_and_references(client, tmp_path):
+    doc = load(client, tmp_path / "slides.pdf")
+    main = post(client, doc + "/ask", origin=PAGE, q="main")
+
+    def fork(parent):
+        return post(client, f"{doc}/tabs/{parent['tab']}/fork/{parent['answer']}")["tab"]
+
+    def delete(tab, **params):
+        return client.delete(f"{doc}/tabs/{tab}", params=params)
+
+    assert delete(main["tab"], tip=main["answer"]).status_code == 409
+    branch = fork(main)
+    saved = post(client, doc + "/ask", tab=branch, parent=main["answer"], q="branch")
+    assert delete(branch).status_code == 409
+    assert delete(branch, tip=main["answer"]).status_code == 409
+    child = fork(saved)
+    assert delete(branch, tip=saved["answer"]).status_code == 409
+    assert delete(child).json()["tab"] == branch
+    sibling = fork(main)
+    cited = post(
+        client, doc + "/ask", tab=sibling, parent=main["answer"], q="cite", refs=[saved["answer"]]
+    )
+    assert delete(branch, tip=saved["answer"]).status_code == 409
+    assert delete(sibling, tip=cited["answer"]).json()["tab"] == main["tab"]
+    # A background close must leave the foreground fork selected.
+    active = fork(main)
+    with st.db(True) as con:
+        for key, turn in [("keep", main), ("remove", saved)]:
+            con.execute("INSERT INTO plots VALUES(?,?)", (key, b"png"))
+            con.execute(
+                """UPDATE messages SET trace=json_set(trace, '$.calculations',
+                   json_array(json_object('plots', json_array(?)))) WHERE id=?""",
+                (key, turn["answer"]),
+            )
+            con.execute(
+                "INSERT INTO pending_edits(id,message,target,content) VALUES(?,?,?,?)",
+                (key, turn["answer"], "{}", b"proposal"),
+            )
+    assert delete(branch, tip=saved["answer"]).json()["tab"] == active
+    with st.db() as con:
+        assert [row[0] for row in con.execute("SELECT id FROM plots")] == ["keep"]
+        assert [row[0] for row in con.execute("SELECT id FROM pending_edits")] == ["keep"]
+    [thread] = client.get(doc).json()["threads"]
+    assert thread["active"] == active
+    assert [t["id"] for t in thread["tabs"]] == [main["tab"], active]
+    assert [m["tab"] for m in thread["messages"]] == [main["tab"]] * 2
+    assert delete(active).json()["tab"] == main["tab"]
+
+
+def test_delete_branch_during_answer(client, tmp_path, monkeypatch):
+    doc = load(client, tmp_path / "slides.pdf")
+    main = post(client, doc + "/ask", origin=PAGE, q="main")
+    fork = post(client, f"{doc}/tabs/{main['tab']}/fork/{main['answer']}")["tab"]
+    branch = post(client, doc + "/ask", tab=fork, parent=main["answer"], q="first")
+    url = f"{doc}/tabs/{fork}"
+    codes = []
+
+    def complete(plan, emit):
+        codes.append(client.delete(url, params={"tip": branch["answer"]}).status_code)
+        return "second answer", "fixture"
+
+    monkeypatch.setattr(llm, "complete", complete)
+    events = stream_events(client, doc, q="second", tab=fork, parent=branch["answer"])
+    assert codes == [409]
+    assert events[-1]["type"] == "done"
+    assert client.delete(url, params={"tip": events[-1]["target"]["answer"]}).is_success
+
+
 def test_projects(client, tmp_path):
     c = client
     a, b, d = [load(c, tmp_path / s) for s in ("scan.pdf", "slides.pdf", "paper.pdf")]
@@ -1547,6 +1615,140 @@ def test_pdf_ruled_table_and_reading_order():
         visual, blocks, extra = st.layout(page, page.get_text(), "pdf")
     assert visual and blocks[0][1] < blocks[-1][1]
     assert extra == [{"table": [["Mode", "Value"], ["A", "42"]]}]
+
+
+def test_pdf_layout_upgrades_borderless_table_without_rewriting_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "HOME", tmp_path)
+    rows = [["Sample", "Temperature", "Pressure", "Removal rate"]] + [
+        [f"Batch {i}", f"{100 + i} C", f"{30 + i} Pa", f"{i + 2}.0 nm/min"] for i in range(6)
+    ]
+    with pdf.open() as file:
+        page = file.new_page()
+        for y, row in enumerate(rows):
+            for x, cell in enumerate(row):
+                page.insert_text((50 + x * 120, 100 + y * 20), cell)
+        text, _ = st.extract(page)
+        assert not page.get_cdrawings()
+        file.save(st.path("old"))
+    # Start with the pre-layout schema and a complete, unversioned index.
+    with st.db(True) as con:
+        con.execute("""CREATE TABLE layouts(doc TEXT, p INTEGER, visual INTEGER, blocks TEXT,
+                       extra TEXT, PRIMARY KEY(doc,p))""")
+    st.init()
+    with st.db(True) as con:
+        con.execute("INSERT INTO documents(id,name,total,opened) VALUES('old','paper.pdf',1,1)")
+        con.execute("INSERT INTO pages VALUES('old',1,?,'[]')", (text,))
+        con.execute("INSERT INTO layouts(doc,p,visual,blocks,extra) VALUES('old',1,0,'[]','[]')")
+        con.execute("INSERT INTO outlines VALUES('old','[]',0)")
+        assert list(st.pending_indexes(con)) == ["old"]
+    st.index("old")
+
+    def unexpected_inference(*args):
+        pytest.fail("An indexed, unchanged page must reuse its layout")
+
+    monkeypatch.setattr(st, "layout", unexpected_inference)
+    with st.db() as con:
+        assert not list(st.pending_indexes(con))
+        doc = st.document(con, "old")
+        for original in (False, True):
+            page = next(st.read_pages(con, doc, [1], original=original, coordinates=True))
+            assert page["visual"] and page["extra"] == [{"table": rows}]
+            assert page["text"] == text and page["blocks"]
+            if original:
+                assert page["size"] == [595, 842] and page["rotation"] == 0
+
+    with st.db(True) as con:
+        con.execute("UPDATE pages SET text='STALE'")
+        monkeypatch.setattr(st, "layout", lambda *args: (True, [], [{"table": [["fresh"]]}]))
+        page = next(st.read_pages(con, doc, [1], original=True))
+        assert page["text"] == text and page["extra"] == [{"table": [["fresh"]]}]
+
+
+def test_pdf_layout_upgrade_resumes_after_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "HOME", tmp_path)
+    st.init()
+    with pdf.open() as file:
+        for word in ("first", "second"):
+            file.new_page().insert_text((50, 80), word)
+        file.save(st.path("doc"))
+    with st.db(True) as con:
+        con.execute("INSERT INTO documents(id,name,total,opened) VALUES('doc','old.pdf',2,1)")
+        con.execute("INSERT INTO outlines VALUES('doc','[]',0)")
+        for p, word in enumerate(("first", "second"), 1):
+            con.execute("INSERT INTO pages VALUES('doc',?,?,'[]')", (p, word))
+            con.execute(
+                "INSERT INTO layouts(doc,p,visual,blocks,extra) VALUES('doc',?,0,'[]','[]')", (p,)
+            )
+
+    stop = threading.Event()
+    seen = []
+    layout = st.layout
+
+    def interrupt(page, text, kind):
+        seen.append(text)
+        stop.set()
+        return layout(page, text, kind)
+
+    monkeypatch.setattr(st, "layout", interrupt)
+    st.index("doc", stop)
+    assert seen == ["first"]
+    st.init()
+    with st.db() as con:
+        assert list(st.pending_indexes(con)) == ["doc"]
+    st.index("doc")
+    assert seen == ["first", "second"]
+    with st.db() as con:
+        assert not list(st.pending_indexes(con))
+
+
+def test_layout_preserves_unmatched_blocks_and_order_within_each_group():
+    blocks = [
+        [0, 0, 10, 5, "left1"],
+        [50, 0, 60, 5, "right1"],
+        [30, 10, 40, 15, "mark"],
+        [0, 20, 10, 25, "left2"],
+        [50, 20, 60, 25, "right2"],
+    ]
+    groups = [{"group_bbox": [0, 0, 10, 30]}, {"group_bbox": [50, 0, 60, 30]}]
+    assert st._ordered_blocks(blocks, groups) == [blocks[i] for i in (0, 3, 2, 1, 4)]
+
+
+def test_pdf_layout_reads_down_each_column():
+    with pdf.open() as file:
+        page = file.new_page()
+        for i in range(5):
+            for column, x, y in (("L", 40, 80), ("R", 310, 98)):
+                top = y + 120 * i
+                page.insert_textbox(
+                    (x, top, x + 240, top + 110),
+                    f"Column {column}{i} Lorem ipsum dolor sit amet, consectetur adipiscing elit. "
+                    "Suspendisse mollis felis eu metus tempus, sed varius sem efficitur. "
+                    "Etiam vel feugiat ligula.",
+                )
+        text, _ = st.extract(page)
+        _, blocks, _ = st.layout(page, text, "pdf")
+        labels = [b[4].split()[1] for b in blocks]
+        assert labels == [f"{column}{i}" for column in "LR" for i in range(5)]
+
+
+def test_pdf_layout_failure_keeps_line_detection(monkeypatch):
+    native = pdf.Page.find_tables
+
+    def find_tables(page, **kwargs):
+        if kwargs.get("union"):
+            raise RuntimeError("model unavailable")
+        assert kwargs["use_layout"] is False
+        return native(page, **kwargs)
+
+    monkeypatch.setattr(pdf.Page, "find_tables", find_tables)
+    with pdf.open() as file:
+        page = file.new_page()
+        for pos in (40, 100, 160):
+            page.draw_line((40, pos), (160, pos))
+            page.draw_line((pos, 40), (pos, 160))
+        for i, value in enumerate("ABCD"):
+            page.insert_text((50 + 60 * (i % 2), 60 + 60 * (i // 2)), value)
+        assert st.layout(page, page.get_text(), "pdf")[2] == [{"table": [["A", "B"], ["C", "D"]]}]
 
 
 def test_failed_batch_is_not_saved(client, tmp_path, monkeypatch):
