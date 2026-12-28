@@ -55,7 +55,7 @@ export function useDirectories(
         setError("")
         const busy = state.tasks.some((t) => t.state !== "idle")
         // Keep a cross-page selection bound to its original catalog version.
-        if (!busy && !selecting && state.tasks.length && version !== state.version) await reload()
+        if (!busy && !selecting && version !== state.version) await reload()
         if (!ignore && (visible || busy || state.tasks.some((t) => t.mode === "auto")))
           timer = window.setTimeout(poll, busy ? 650 : visible ? 4000 : 15000)
       } catch (e) {

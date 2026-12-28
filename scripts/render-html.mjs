@@ -73,7 +73,7 @@ try {
     `
   // These operations run through the automation channel, while scripts from
   // the imported page remain disabled.
-  const valid = await page.evaluate(async ({ css, images }) => {
+  const valid = await page.evaluate(async ({ css, images, mode }) => {
     const style = document.createElement("style")
     style.textContent = css
     document.head.append(style)
@@ -111,7 +111,19 @@ try {
     }
     await Promise.all(Array.from(document.images, (img) => img.decode().catch(() => {})))
     const body = document.body
-    if (!body.innerText.trim() && !body.querySelector("img, svg, math")) return false
+    if (!body.innerText.trim() && !body.querySelector("img, svg, math")) {
+      // Script-only documents still need a static page for the reader. Do
+      // not run the program or expose its source to the page index or chat.
+      const dynamic = Array.from(document.scripts).some((script) =>
+        /^(?:module|(?:application|text)\/(?:java|ecma)script)?$/i.test(script.type.trim()) &&
+        (script.src || script.textContent.trim()))
+      if (!dynamic || mode === "--markdown") return false
+      if (mode === "--read") return true
+      const note = document.createElement("body")
+      note.textContent = "この文書は JavaScript で描画されます。上部の「JavaScript 表示」で開いてください。"
+      document.documentElement.replaceChildren(note)
+      return true
+    }
     await document.fonts.ready
     // Chromium reserves the widest variant even for one-em stretchy parentheses.
     // Measure before changing layout so tall fractions and matrices keep their fences.
@@ -138,7 +150,7 @@ try {
       }
     }
     return true
-  }, { css, images })
+  }, { css, images, mode: process.argv[3] })
   if (valid && markdown) await page.evaluate(markdown.fitMarkdownMath)
   if (!valid) process.exitCode = 3
   else if (process.argv[3] === "--read") {

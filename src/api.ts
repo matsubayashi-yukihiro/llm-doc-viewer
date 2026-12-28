@@ -8,6 +8,7 @@ export type Origin = {
 export type Position = { page: number; x: number; y: number; scale: string; rotation: number }
 export type View = {
   position?: Position
+  interactive?: boolean
   thread?: string
   pane?: boolean
   width?: number
@@ -151,6 +152,7 @@ export type Thread = {
 export type Progress = { indexed: number; noText: number[]; ready: boolean }
 export type Data = {
   document: Doc
+  preferInteractive?: boolean
   sync?: { source: string; relative: string } | null
   threads: Thread[]
   progress: Progress

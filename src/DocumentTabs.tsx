@@ -30,7 +30,7 @@ const labels = {
   error: "エラー",
 }
 export type Activity = keyof typeof labels
-type TabFile = FileInfo & Partial<Pick<Library["docs"][number], "folder" | "archived">>
+type TabFile = FileInfo & Partial<Pick<Library["docs"][number], "folder" | "archived" | "location">>
 export type OpenDocument = (file: TabFile, focus?: boolean, start?: Position) => void
 
 export function fileClicks(open: (focus: boolean) => void) {
@@ -126,11 +126,10 @@ export function useDocumentTabs({ docs, folders }: Library) {
   const [session, setSession] = useState(() => restore(docs))
   const { tabs, order, active, pinned, recent, readers } = session
   const files = useTabFiles(docs, order)
-  const locations = useMemo(() => {
+  const { locations, paths } = useMemo(() => {
     const index = new Map<string, Pick<Folder, "path" | "parent">>(folders.map((f) => [f.id, f]))
     index.set("", { path: "未整理", parent: null })
-    index.set("archive", { path: "同期履歴", parent: null })
-    return index
+    return { locations: index, paths: new Map(folders.map((f) => [f.path, f.id])) }
   }, [folders])
   // New tabs can precede the library refresh during a multi-file import.
   const byId = new Map(tabs.map((t) => [t.id, { ...t, name: files.get(t.id)?.name ?? t.name }]))
@@ -139,15 +138,21 @@ export function useDocumentTabs({ docs, folders }: Library) {
     // A refreshed catalog takes precedence after moves and syncs.
     const tab = byId.get(id)!
     const file = files.get(id) ?? tab
-    // Both the folder tree and the tab strip use the same path, innermost first.
+    // The tree can still point to an archived edition's original directory.
+    // Its actual listing and tab membership remain in the archive.
+    const archived = file.archived
+    const origin = archived && file.location?.split("/").slice(0, -1).join("/")
     const folderIds: string[] = []
-    let folderId = file.archived ? "archive" : file.folder === null ? "" : file.folder
+    let folderId = file.folder === null ? "" : file.folder
+    if (archived) folderId = origin ? paths.get(origin) : undefined
     while (folderId !== undefined) {
       folderIds.push(folderId)
       folderId = locations.get(folderId)?.parent ?? undefined
     }
-    const path = locations.get(folderIds[0])?.path
-    return { ...tab, pinned: i < pinned, folderIds, path }
+    const path = archived
+      ? "同期履歴" + (origin ? "　" + origin : "")
+      : locations.get(folderIds[0])?.path
+    return { ...tab, archived, pinned: i < pinned, folderIds, path }
   })
   const closed = recent.map(({ id }) => byId.get(id)!)
   const selected = byId.get(active)
@@ -161,7 +166,7 @@ export function useDocumentTabs({ docs, folders }: Library) {
   }, [active, selected?.name])
 
   function open(file: TabFile, focus = true, start?: Position) {
-    const { id, name, format, extension, total, folder, archived } = file
+    const { id, name, format, extension, total, folder, archived, location } = file
     setSession((s) => {
       // The empty ID is the library tab, also when no documents are open yet.
       const active = focus ? id : s.active
@@ -176,7 +181,7 @@ export function useDocumentTabs({ docs, folders }: Library) {
           recent: s.recent.filter((t) => t.id !== id),
           tabs: s.tabs.some((t) => t.id === id)
             ? s.tabs
-            : [...s.tabs, { id, name, format, extension, total, folder, archived, start }],
+            : [...s.tabs, { id, name, format, extension, total, folder, archived, location, start }],
         },
         active,
       )
@@ -517,7 +522,10 @@ export function DocumentTabs({
                 )}
                 <span
                   className="ellipsis"
-                  data-in-folder={(!active && tab.folderIds.includes(folder)) || undefined}
+                  data-in-folder={
+                    (!active && (tab.archived ? folder === "archive" : tab.folderIds.includes(folder))) ||
+                    undefined
+                  }
                 >
                   {tab.name}
                 </span>

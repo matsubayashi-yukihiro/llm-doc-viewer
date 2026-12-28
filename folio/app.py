@@ -84,11 +84,12 @@ async def local_only(request: Request, call_next):
         ):
             return JSONResponse({"detail": "同じ画面から操作してください。"}, status_code=403)
     resp = await call_next(request)
-    resp.headers["Content-Security-Policy"] = (
+    resp.headers.setdefault(
+        "Content-Security-Policy",
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; "
         "style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' blob: data:; "
         "connect-src 'self' blob:; media-src 'none'; object-src 'none'; "
-        "frame-ancestors 'none'; base-uri 'none'"
+        "frame-ancestors 'none'; base-uri 'none'",
     )
     resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["X-Content-Type-Options"] = "nosniff"
@@ -200,13 +201,16 @@ def read(doc: str):
         app.state.jobs.put(doc)
     with db() as con:
         d = document(con, doc)
-        return dict(
+        data = dict(
             document=d,
             sync=directories.file_link(con, doc),
             threads=st.threads(con, doc),
             progress=st.progress(con, doc),
             memory=memory_rows(con, d["project"]),
         )
+    if d["format"] == "html":
+        data["preferInteractive"] = markup.prefer_interactive(st.original_path(doc, "html"))
+    return data
 
 
 @app.get("/api/docs/{doc}/progress")
@@ -243,6 +247,40 @@ def download(doc: str):
     return FileResponse(
         source, media_type="application/octet-stream", filename=naming.download_name(d)
     )
+
+
+@app.get("/api/docs/{doc}/interactive")
+def interactive_html(doc: str, request: Request):
+    # Only the viewer can request an executable copy. Keep the opaque origin
+    # enforced by the response too, independent of the embedding element.
+    if (
+        request.headers.get("sec-fetch-dest") != "iframe"
+        or request.headers.get("sec-fetch-site") != "same-origin"
+    ):
+        raise HTTPException(403, "文書の「JavaScript 表示」から開いてください。")
+    with db() as con:
+        if document(con, doc)["format"] != "html":
+            raise HTTPException(404, "HTML 文書ではありません。")
+    try:
+        html = markup.interactive_html(st.original_path(doc, "html"))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "取り込み時のファイルが見つかりません。") from exc
+    except ValueError as exc:
+        raise HTTPException(422, "HTML を読み取れません。") from exc
+    # Allow local submit handlers (e.g. recalculating with new inputs), while
+    # form-action forbids sending form data to any actual destination.
+    headers = {
+        "Content-Security-Policy": (
+            "sandbox allow-scripts allow-forms; default-src 'none'; "
+            "script-src 'unsafe-inline' data: blob:; "
+            "worker-src blob:; style-src 'unsafe-inline' data:; font-src data: blob:; "
+            "img-src data: blob:; connect-src 'none'; frame-src 'none'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        ),
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=(), display-capture=()",
+        "X-DNS-Prefetch-Control": "off",
+    }
+    return Response(html, media_type="text/html", headers=headers)
 
 
 @app.post("/api/docs/{doc}/name/suggest")

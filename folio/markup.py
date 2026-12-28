@@ -7,6 +7,8 @@ import json
 import os
 import re
 import subprocess
+from functools import lru_cache
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -27,6 +29,88 @@ def render_html(source: Path, target: Path, *, structure=False):
     """Print via Chromium so MathML, SVG and print styles retain their semantics."""
     html = decode(source.read_bytes(), "html")
     return chromium(html, target, "--structure" if structure else None)
+
+
+class _HtmlFeatures(HTMLParser):
+    """Classify the original HTML without loading resources or running scripts."""
+
+    script = controls = content = mathjax = False
+    skip = ""
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip:
+            return
+        if tag in {"style", "title", "script", "noscript"}:
+            self.skip = tag
+        if tag == "script":
+            attributes = dict(attrs)
+            src = (attributes.get("src") or "").lower()
+            kind = (attributes.get("type") or "").split(";")[0].strip().lower()
+            self.mathjax |= "mathjax" in src
+            self.script |= (not src or src.startswith("data:")) and kind in {
+                "", "module", "text/javascript", "application/javascript",
+                "text/ecmascript", "application/ecmascript",
+            }
+        elif tag in {"noscript", "canvas", "input", "select", "button", "output"}:
+            self.controls = True
+        elif tag in {"img", "svg", "math"}:
+            self.content = True
+
+    def handle_endtag(self, tag):
+        if self.skip == tag:
+            self.skip = ""
+
+    def handle_data(self, data):
+        if not self.skip and data.strip():
+            self.content = True
+
+
+# Imported sources are content-addressed. Cache only the two flags, not
+# document text, across chat refreshes and reader loads.
+@lru_cache(maxsize=256)
+def _html_features(source: Path) -> tuple[bool, bool]:
+    features = _HtmlFeatures()
+    html = decode(source.read_bytes(), "html")
+    try:
+        features.feed(html)
+        features.close()
+    except (ValueError, AssertionError):
+        return False, False
+    # A script on a printable article may be incidental.
+    dynamic = features.script and (features.controls or not features.content)
+    return dynamic or features.mathjax, features.mathjax
+
+
+def prefer_interactive(source: Path) -> bool:
+    try:
+        return source.is_file() and _html_features(source)[0]
+    except (OSError, ValueError):
+        return False  # Keep the stored PDF readable if the original is unavailable.
+
+
+def interactive_html(source: Path) -> str:
+    html = decode(source.read_bytes(), "html")
+    # MathJax CDN loaders cannot run offline. Use the bundled TeX renderer
+    # for these documents only, producing native MathML without web fonts.
+    if not _html_features(source)[1]:
+        return html
+    dist = Path(__file__).resolve().parents[1] / "node_modules/katex/dist"
+    for name in ("katex.min.js", "contrib/auto-render.min.js"):
+        html += "<script>" + (dist / name).read_text(encoding="utf-8") + "</script>"
+    return html + r"""
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  renderMathInElement(document.body, {
+    output: "mathml", trust: false, maxSize: 30,
+    delimiters: [
+      {left: "$$", right: "$$", display: true},
+      {left: "\\[", right: "\\]", display: true},
+      {left: "\\(", right: "\\)", display: false},
+      {left: "$", right: "$", display: false}
+    ]
+  })
+})
+</script>"""
 
 
 def readable_source(source: Path, kind: str):

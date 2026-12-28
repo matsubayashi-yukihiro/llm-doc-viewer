@@ -14,6 +14,7 @@ import {
   FolderPlus,
   FolderSync,
   FolderUp,
+  History,
   Inbox,
   LibraryBig,
   ListTree,
@@ -250,7 +251,7 @@ export function QuickOpen({
 
 type Props = Common & ModelControls & {
   active: boolean
-  openTabs: { id: string; folderIds: string[] }[]
+  openTabs: { id: string; folderIds: string[]; archived?: number | null }[]
   lastReadId?: string
   folder: string
   setFolder: (folder: string) => void
@@ -424,11 +425,12 @@ export function LibraryManager(props: Props) {
   const { scope, result, error, filters, pager, reset, page } = useListing(library, folder, active)
   const { tree, byId, unfiled, maxLevel } = useMemo(() => folderIndex(library), [library])
   const openIds = new Set<string>()
-  const openPaths = new Map<string, "direct" | "ancestor">()
-  for (const { id, folderIds: [direct, ...parents] } of props.openTabs) {
+  const openPaths = new Map<string, "direct" | "ancestor" | "history">()
+  for (const { id, archived, folderIds: [direct, ...parents] } of props.openTabs) {
     openIds.add(id)
+    if (archived) openPaths.set("archive", "direct")
     if (direct === undefined) continue
-    openPaths.set(direct, "direct")
+    if (openPaths.get(direct) !== "direct") openPaths.set(direct, archived ? "history" : "direct")
     for (const parent of parents) {
       if (openPaths.has(parent)) break
       openPaths.set(parent, "ancestor")
@@ -439,9 +441,11 @@ export function LibraryManager(props: Props) {
     if (!kind) return
     return {
       "data-tab-path": kind,
-      "aria-description": kind === "direct"
-        ? "タブで開いている文書があります"
-        : "下位フォルダにタブで開いている文書があります",
+      "aria-description": {
+        direct: "タブで開いている文書があります",
+        ancestor: "下位フォルダにタブで開いている文書があります",
+        history: "この場所の旧版を同期履歴から開いています",
+      }[kind],
     }
   }
   const current = byId.get(folder)
@@ -473,19 +477,51 @@ export function LibraryManager(props: Props) {
   const levels = Array.from({ length: Math.max(5, maxLevel) }, (_, i) => i + 1)
   if (depth !== "all" && depth > levels.length) levels.push(depth)
   const [drawer, setDrawer] = useState(false)
-  // The sidebar remounts when returning from a reader. Reveal the deepest
-  // rendered folder without changing the user's selection or expanding a branch.
+  const isExpanded = (id: string, level: number) =>
+    overrides.get(id) ?? (depth === "all" || level < depth)
+  const previousPaths = useRef<Map<string, string> | null>(null)
+  const [revealTab, setRevealTab] = useState<Props["openTabs"][number]>()
+  // Reveal paths on entry and when a tab opens, moves or finishes its lookup.
+  // An unrelated render must not undo a manual collapse or steal the scroll.
   useLayoutEffect(() => {
-    if (!active) return
-    const tab = props.openTabs.find((t) => t.id === props.lastReadId) ?? props.openTabs[0]
-    for (const id of tab?.folderIds ?? []) {
+    if (!active) {
+      previousPaths.current = null
+      setRevealTab(undefined)
+      return
+    }
+    const previous = previousPaths.current
+    const paths = new Map<string, string>()
+    let next: Map<string, boolean> | undefined
+    let target: typeof revealTab
+    for (const tab of props.openTabs) {
+      const { id, folderIds: [direct, ...parents] } = tab
+      if (!direct || !byId.has(direct)) continue
+      paths.set(id, direct)
+      if (previous?.get(id) === direct) continue
+      for (const parent of parents) {
+        if (!isExpanded(parent, byId.get(parent)!.level)) {
+          next ??= new Map(overrides)
+          next.set(parent, true)
+        }
+      }
+      if (previous || !target || id === props.lastReadId) target = tab
+    }
+    previousPaths.current = paths
+    if (target || (revealTab && !paths.has(revealTab.id))) setRevealTab(target)
+    if (next) setOverrides(next)
+  }, [active, props.openTabs, props.lastReadId, byId, depth, overrides])
+  // Measure after the branch has mounted. A drawer can open with a shorter
+  // viewport than the desktop tree, even when the same tab is still open.
+  useLayoutEffect(() => {
+    if (!active || !revealTab) return
+    for (const id of revealTab.folderIds) {
       const row = document.getElementById("folder-" + id)
-      if (row) {
+      if (row?.offsetWidth) {
         row.scrollIntoView({ block: "nearest" })
         break
       }
     }
-  }, [active, drawer])
+  }, [active, drawer, depth, revealTab])
   const [chat, setChat] = useState(false)
   const [drag, setDrag] = useState<string>()
   const [over, setOver] = useState<string>()
@@ -604,7 +640,7 @@ export function LibraryManager(props: Props) {
   function branch(parent: string | null): React.ReactNode {
     return tree.get(parent)?.map((f) => {
       const expandable = tree.has(f.id)
-      const expanded = overrides.get(f.id) ?? (depth === "all" || f.level < depth)
+      const expanded = isExpanded(f.id, f.level)
       return (
         <li key={f.id}>
           <div
@@ -633,7 +669,10 @@ export function LibraryManager(props: Props) {
             >
               {synced.has(f.id) ? <FolderSync /> : folder === f.id ? <FolderOpen /> : <Folder />}
               <span className="ellipsis">{f.name}</span>
-              <small>{f.count}</small>
+              <small>
+                {openPaths.get(f.id) === "history" && <History aria-label="旧版をタブで表示中" />}
+                {f.count}
+              </small>
             </button>
           </div>
           {expandable && expanded && <ul>{branch(f.id)}</ul>}

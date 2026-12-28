@@ -172,7 +172,7 @@ def file_link(con, doc):
         return dict(source=links[0]["source"], relative=links[0]["relative"])
 
 
-def release(con, task, old):
+def release(con, old):
     # Only the link that originally placed a document may retire it. Existing
     # imports, manually organized copies and other paths with the same bytes win.
     if not old["placed"]:
@@ -198,7 +198,17 @@ def release(con, task, old):
             (folder, other["source"], relative),
         )
     else:
-        location = f"{Path(task.path).name}/{old['relative']}"
+        # Keep the library's full folder path, including a custom destination
+        # or renamed parent, before clearing the archived edition's folder.
+        directory_path = st.one(con, """
+            WITH RECURSIVE branch(parent,path) AS (
+              SELECT parent,name FROM folders WHERE id=?
+              UNION ALL
+              SELECT f.parent,f.name||'/'||b.path FROM folders f JOIN branch b ON f.id=b.parent
+            )
+            SELECT path FROM branch WHERE parent IS NULL
+        """, current["folder"])["path"]
+        location = f"{directory_path}/{current['name']}"
         con.execute("UPDATE documents SET folder=NULL WHERE id=?", (doc,))
         con.execute("INSERT INTO sync_archive VALUES(?,?,?)", (doc, location, time.time()))
 
@@ -272,7 +282,7 @@ def import_file(task, root, relative, old, jobs):
             )
             record_images(con)
             if old:
-                release(con, task, previous)
+                release(con, previous)
 
         def record_images(con):
             if kind == "markdown":
@@ -339,7 +349,7 @@ def synchronize(task, jobs):
                     (task.id, st.encode(list(before))),
                 ).fetchall()
                 for old in removed:
-                    release(con, task, old)
+                    release(con, old)
             report.removed = len(before)
 
 

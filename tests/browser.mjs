@@ -458,6 +458,92 @@ async function anchorBounds(n, selector) {
     })
   }, selector)
 }
+async function checkInteractiveHtml() {
+  const html = `<!doctype html><meta charset="UTF-8"><div id="app"></div>
+    <script defer src="https://example.invalid/mathjax/tex-svg.js"></script>
+    <script>
+      const app = document.querySelector('#app')
+      app.innerHTML = '<p>$x^2$</p><form><button>加算</button><output></output></form>'
+      const output = app.querySelector("output")
+      const worker = new Worker(URL.createObjectURL(new Blob(
+        ["onmessage = e => postMessage(e.data + 1)"], {type:"text/javascript"})))
+      worker.onmessage = e => { output.textContent = e.data }
+      app.querySelector("form").onsubmit = e => {
+        e.preventDefault()
+        worker.postMessage(Number(output.textContent))
+      }
+      worker.postMessage(40)
+      fetch("/api/library").catch(() => { app.dataset.blocked = "yes" })
+    </script>`
+  await p.locator('input[type="file"]').setInputFiles({
+    name: "計算.htm", mimeType: "text/html", buffer: Buffer.from(html),
+  })
+  await wait('.docname:has-text("計算.htm")')
+  const frame = p.frameLocator(".interactive-reader iframe")
+  await frame.locator('output:text-is("41")').waitFor()
+  assert.equal(await count("#viewer"), 0)
+  await frame.locator('#app[data-blocked="yes"] math').waitFor()
+  assert.deepEqual(await frame.locator("body").evaluate(() => {
+    const denied = (access) => {
+      try { access() } catch (err) { return err.name }
+    }
+    return [self.origin, denied(() => parent.document), denied(() => localStorage.length)]
+  }), ["null", "SecurityError", "SecurityError"])
+  await frame.locator("button").click()
+  await frame.locator('output:text-is("42")').waitFor()
+  await click("#libraryTab")
+  await click('#documentTabs [role=tab]:has-text("計算.htm")')
+  await frame.locator('output:text-is("42")').waitFor()
+  await click('.interactive-reader [title="文書を再読み込み"]')
+  await frame.locator('output:text-is("41")').waitFor()
+  // A blocked navigation may replace the child document with an error page.
+  // Check Chromium's enforcement and the suite-wide external request guard.
+  const blocked = p.waitForEvent("console", (message) => message.text().includes("form-action"))
+  await frame.locator("form").evaluate((form) => {
+    form.action = "https://example.invalid/submit"
+    form.submit()
+  })
+  await blocked
+  await click('.interactive-reader .mode')
+  await rendered(1)
+  assert.equal(await count("iframe"), 0)
+  await p.reload()
+  await rendered(1)
+  assert.equal(await count("iframe"), 0)
+  await click(".run-html")
+  await frame.locator('output:text-is("41")').waitFor()
+  await click('.document-tab:has-text("計算.htm") .close-document')
+
+  // Simulators can have a printable layout and an old PDF reading position,
+  // even though none of the controls work on those printed pages.
+  const simulator = `<h1>実験</h1><canvas></canvas>
+    <section style="page-break-before: always">条件</section>
+    <noscript>このシミュレーターには JavaScript が必要です。</noscript>
+    <script>document.body.append("計算完了")</script>`
+  const imported = await p.request.post(url + "/api/import", {
+    headers: { "X-Folio": "1" },
+    multipart: { file: {name:"実験.html", mimeType:"text/html", buffer:Buffer.from(simulator)} },
+  })
+  const doc = await imported.json()
+  assert.equal(doc.total, 2)
+  const saved = await p.request.put(url + "/api/docs/" + doc.id + "/view", {
+    headers: { "X-Folio": "1" },
+    data: {position: {page:2, scale:"1.25", rotation:0, x:300, y:710}},
+  })
+  assert(saved.ok())
+  await p.evaluate((id) => {
+    localStorage.setItem("folio-tabs", JSON.stringify([id]))
+    localStorage.setItem("folio-last", id)
+  }, doc.id)
+  await p.reload()
+  await frame.getByText("計算完了").waitFor()
+  assert.equal(await count("#viewer"), 0)
+  await click(".interactive-reader .mode")
+  await rendered(2)
+  assert.equal(await p.inputValue("#page"), "2")
+  assert.equal(await p.innerText("#zoom option:checked"), "125%")
+  console.log("interactive HTML: script-only import, isolated worker, offline math, tab state, reload")
+}
 async function checkMarkup() {
   await click("#open")
   const accept = await p.locator('input[type="file"]').getAttribute("accept")
@@ -541,6 +627,21 @@ async function checkMarkup() {
   await rect(2, 0.07, 0.15, 0.60, 0.29)
   await send("図の内容を確認してください")
   await shot("html")
+  await p.fill("#question", "ページへの下書き")
+  await click(".run-html")
+  const live = p.frameLocator(".interactive-reader iframe")
+  await live.locator("h1").waitFor()
+  assert.equal(await live.locator("body").evaluate(() => window.folioUnexpectedScript), true)
+  assert.equal(await p.evaluate(() => window.folioUnexpectedScript), undefined)
+  await click('.interactive-reader .mode')
+  await rendered(2)
+  assert.equal(await p.inputValue("#page"), "2")
+  assert.equal(await p.inputValue("#question"), "ページへの下書き")
+  await p.fill("#question", "")
+  await click(".run-html")
+  await click('[title="原文の位置に移動"]')
+  await rendered(2)
+  await wait(".hit.destination")
   await click("#open")
   await wait('dialog button:has-text("付録.markdown")')
   await click('.library-file:has-text("付録.markdown") .icon')
@@ -1315,6 +1416,12 @@ async function checkDirectorySync() {
   await wait('.folder-name[data-tab-path="direct"]:has-text("同期履歴")')
   await wait('.folder-name[title="ローカル資料/ノート"][data-tab-path="direct"]')
   assert.equal(await count('.folder-name[data-tab-path]:has-text("未整理")'), 0)
+  await p.locator('#documentTabs [role="tab"]:has-text("作業.md")').last().click({ button: "middle" })
+  await wait('.folder-name[title="ローカル資料/ノート"][data-tab-path="history"]')
+  await p.reload()
+  await wait('.folder-name[title="ローカル資料/ノート"][data-tab-path="history"]')
+  await wait('.folder-name[title="ローカル資料"][data-tab-path="ancestor"]')
+  await wait('.folder-name[data-tab-path="direct"]:has-text("同期履歴")')
   await openDialog()
   await wait(sourceRow)
   writeFileSync(note, "# Changed content")
@@ -1389,12 +1496,14 @@ async function checkOpenFolderPaths() {
   await (await find("追加.md")).locator(".catalog-open").click({ button: "middle" })
   await wait(mark("文献", "ancestor"))
   await p.unroute(lookup)
-  assert.equal(await count(".folder-tree [data-tab-path]"), 1)
+  await wait(mark(leaf, "direct"))
+  assert.equal(await count(".folder-tree [data-tab-path]"), 4)
+  assert.equal(await depth.inputValue(), "1")
   assert.equal(await count(".catalog-file[data-open-tab]"), 1)
   assert.equal(await count("#documentTabs [data-in-folder]"), 0)
   assert((await tab("追加.md").getAttribute("title")).includes(leaf))
   await p.reload()
-  await wait(mark("文献", "ancestor"))
+  await wait(mark(leaf, "direct"))
   assert.equal(await depth.inputValue(), "1")
   await depth.selectOption("all")
   await wait(mark(leaf, "direct"))
@@ -1415,15 +1524,22 @@ async function checkOpenFolderPaths() {
   // Returning from a reader remounts the folder tree. A deep location
   // should be in view without changing the selected folder.
   await p.setViewportSize({ width: 1440, height: 520 })
+  await p.getByRole("button", { name: "全部たたむ" }).click()
+  assert.equal(await count(".folder-tree ul ul"), 0)
   await tab("追加.md").click()
   await rendered(1)
   await click("#libraryTab")
   await wait(mark(leaf, "direct"))
-  assert(await select(mark(leaf, "direct")).evaluate((el) => {
+  const inView = () => select(mark(leaf, "direct")).evaluate((el) => {
     const tree = el.closest(".folder-tree").getBoundingClientRect()
     const row = el.getBoundingClientRect()
     return row.top >= tree.top - 1 && row.bottom <= tree.bottom + 1
-  }))
+  })
+  assert(await inView())
+  await p.setViewportSize({ width: 390, height: 510 })
+  await click('[title="フォルダ一覧"]')
+  assert(await inView())
+  await click('[aria-label="一覧を閉じる"]')
   assert.equal(await parent.getAttribute("aria-current"), "location")
   await p.setViewportSize({ width: 1440, height: 960 })
   await click(mark(leaf, "direct"))
@@ -1652,6 +1768,7 @@ try {
   await checkDirectorySync()
   await checkOpenFolderPaths()
   await checkLibraryGestures()
+  await checkInteractiveHtml()
   await p.evaluate(() => localStorage.clear())
   await p.goto("about:blank")
   await stop()

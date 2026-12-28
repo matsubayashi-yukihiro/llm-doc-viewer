@@ -27,7 +27,7 @@ import {
 } from "./api"
 import { appName, Icon, Modal } from "./ui"
 import type { Engine } from "./engine"
-import { Reader } from "./Reader"
+import { InteractiveReader, Reader } from "./Reader"
 import { Chat, type Draft } from "./Chat"
 import { CodexSettings, useCodexChoice, type ModelControls } from "./CodexSettings"
 import { DocumentTabs, useDocumentTabs, type Activity, type OpenDocument } from "./DocumentTabs"
@@ -318,6 +318,7 @@ function Workspace({
     id = doc.id,
     base = "docs/" + id
   const engine = useRef<Engine | null>(null)
+  const pendingLocation = useRef<Origin | undefined>(undefined)
   // Keep the original link while this tab is open, even if a sync or a
   // completed edit has already moved this edition into the archive.
   const source = useRef(data.sync)
@@ -332,6 +333,13 @@ function Workspace({
     ...doc.view,
   }))
   const state = useRef(view)
+  const interactive = doc.format === "html" && (view.interactive ?? data.preferInteractive ?? false)
+  useLayoutEffect(() => {
+    if (!interactive && engine.current && pendingLocation.current) {
+      engine.current.go(pendingLocation.current)
+      pendingLocation.current = undefined
+    }
+  }, [interactive, controls.keepReader, active])
   const [page, setPage] = useState(view.position?.page || 1)
   const [draft, setDraft] = useState<Draft | undefined>(
     data.threads.length ? undefined : { id: 0, origin: { type: "page", p: page, boxes: [] }, prompt: "" },
@@ -412,7 +420,13 @@ function Workspace({
   }, [modal])
   function locate(o: Origin) {
     if (narrow()) update({ pane: false })
-    engine.current?.go(o)
+    showPage(o)
+  }
+  function showPage(o: Origin) {
+    if (interactive) {
+      pendingLocation.current = o
+      update({ interactive: false })
+    } else engine.current?.go(o)
   }
   const select = (t: Thread, tab = t.active, jump = false, mid?: string) => {
     setModal(undefined)
@@ -426,7 +440,7 @@ function Workspace({
       }))
       void api(base + "/tabs/" + tab + "/select", {}).catch((err) => report(err.message))
     }
-    if (jump && t.origin.p) engine.current?.go(t.origin)
+    if (jump && t.origin.p) showPage(t.origin)
   }
   async function refresh(target?: Target) {
     const fresh = await api<Data>(base)
@@ -498,10 +512,22 @@ function Workspace({
   }
   return (
     <>
-      <WorkspaceBody active={active}>
-        {controls.keepReader && (
+      {/* Detaching an iframe destroys its controls, worker and scroll position.
+          The interactive reader has no PDF controls or IDs to detach. */}
+      <WorkspaceBody active={active || (interactive && controls.keepReader)}>
+        {controls.keepReader && (interactive ? (
+          <InteractiveReader
+            doc={doc}
+            page={page}
+            close={() => update({ interactive: false })}
+            chat={!view.pane ? () => update({ pane: true }) : undefined}
+            reload={reloadDocument}
+            report={report}
+          />
+        ) : (
           <Reader
             visible={active}
+            runHtml={() => update({ interactive: true })}
             doc={doc}
             view={state.current}
             history={history.current}
@@ -517,7 +543,7 @@ function Workspace({
             open={(t) => select(t)}
             report={report}
           />
-        )}
+        ))}
         <Chat
           data={data}
           open={controls.open}
@@ -842,6 +868,10 @@ function LibraryView({ library, reload }: Pick<Controls, "library" | "reload">) 
             <li>
               ファイル名をホイールクリックすると、今の画面のまま別の文書タブを開けます。
               左右のサイドバーは境界をドラッグして幅を変え、ダブルクリックで元に戻せます。
+            </li>
+            <li>
+              JavaScript が必要な HTML は操作画面で開きます。「ページ表示」と「JavaScript 表示」（狭い画面では「JS」）を切り替えられます。
+              表示方法は文書ごとに記憶します。検索、範囲選択、会話の参照先にはページ表示を使います。
             </li>
             <li>
               「パスで取り込み・同期」に絶対パスを入力すると、下位フォルダも取り込めます。手動同期と自動同期では、更新前の文書と元で削除された文書が「同期履歴」に残ります。

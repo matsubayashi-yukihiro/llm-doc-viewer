@@ -50,11 +50,16 @@ export function Sidebar({
   const dragWidth = (x: number) => clamp(start.current.width + (x - start.current.x) * direction)
   useLayoutEffect(() => {
     const el = pane.current!
-    const center = el.parentElement!.querySelector<HTMLElement>(
-      ":scope > .catalog, :scope > .reader",
-    )!
+    let center: HTMLElement | undefined
     const observer = new ResizeObserver(() => {
       if (!el.offsetWidth) return
+      // Switching between printed pages and HTML replaces the center panel
+      // while leaving the conversation (and this grip) mounted.
+      if (!center?.isConnected) {
+        if (center) observer.unobserve(center)
+        center = el.parentElement!.querySelector<HTMLElement>(":scope > .catalog, :scope > .reader")!
+        observer.observe(center)
+      }
       const css = getComputedStyle(el)
       const available =
         css.position === "absolute"
@@ -67,7 +72,6 @@ export function Sidebar({
       })
     })
     observer.observe(el)
-    observer.observe(center)
     return () => observer.disconnect()
   }, [])
 

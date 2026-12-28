@@ -320,7 +320,11 @@
   gap: 6px;
   opacity: 1;
 }
-.folder-name[data-tab-path] small::before,
+.folder-name[data-tab-path="history"] small .lucide {
+  width: 13px;
+  height: 13px;
+}
+.folder-name[data-tab-path]:not([data-tab-path="history"]) small::before,
 .catalog-file[data-open-tab] .file-data > span::before {
   content: "";
   width: 5px;

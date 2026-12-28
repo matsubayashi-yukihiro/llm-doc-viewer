@@ -654,6 +654,48 @@ button[aria-expanded="true"]:not(.primary) {
   color: var(--accent);
   background: var(--tint);
 }
+.run-html,
+.interactive-reader .mode {
+  color: var(--accent);
+  background: var(--tint);
+}
+.run-html:hover,
+.interactive-reader .mode:hover {
+  background: var(--highlight);
+}
+.interactive-reader iframe {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  background: white;
+  color-scheme: light;
+}
+.interactive-reader .tools {
+  display: flex;
+}
+.interactive-reader .tools > span {
+  color: var(--sub);
+  font-weight: 400;
+  font-size: 12px;
+}
+@container (max-width: 850px) {
+  .tools:has(.run-html) .mode:not(.run-html) span,
+  .run-html .lucide {
+    display: none;
+  }
+}
+@container (max-width: 710px) {
+  .run-html::after {
+    content: "JS";
+    font-weight: 650;
+  }
+}
+@container (max-width: 480px) {
+  .interactive-reader .tools > span {
+    display: none;
+  }
+}
 .book {
   flex: 1;
   min-height: 0;

@@ -19,6 +19,7 @@ from folio.app import app, cancel_stream, stream_result
 from folio.document_tools import DocumentTools
 
 HEAD = {"X-Folio": "1"}
+FRAME = {"Sec-Fetch-Dest": "iframe", "Sec-Fetch-Site": "same-origin"}
 STREAM = {"Accept": "application/x-ndjson"}
 PAGE = {"type": "page", "p": 1}
 
@@ -507,9 +508,13 @@ def test_html_static_pages(client, tmp_path):
         ).encode("cp932")
     )
     path = load(client, src)
+    assert client.get(path).json()["preferInteractive"] is False
     doc = client.get(path).json()["document"]
     assert doc["format"] == "html" and doc["total"] == 2
     assert (st.HOME / (doc["id"] + ".html")).read_bytes() == src.read_bytes()
+    assert client.get(path + "/download").content == src.read_bytes()
+    frame = client.get(path + "/interactive", headers=FRAME)
+    assert frame.text == src.read_text(encoding="cp932")
     res = client.get(path + "/file")
     assert res.headers["content-type"] == "application/pdf"
     with st.PDF_LOCK, pdf.open(stream=res.content, filetype="pdf") as file:
@@ -621,13 +626,62 @@ def test_html_math_refresh_keeps_reading_position_and_protects_threads(tmp_path,
             assert "OldLayout" in untouched[0].get_text()
 
 
+def test_interactive_html_isolated_from_reader(client, tmp_path):
+    src = tmp_path / "計算.html"
+    src.write_text("<script>document.write('ScriptOnly')</script>")
+    path = load(client, src)
+    assert client.get(path).json()["preferInteractive"] is True
+    assert client.get(path).json()["document"]["total"] == 1
+    pages = client.get(path + "/file")
+    with st.PDF_LOCK, pdf.open(stream=pages.content, filetype="pdf") as file:
+        assert "JavaScript" in file[0].get_text() and "ScriptOnly" not in file[0].get_text()
+    assert not markup.readable_source(src, "html")
+    assert client.get(path + "/interactive").status_code == 403
+    for header in [{"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Dest": "document"}]:
+        assert client.get(path + "/interactive", headers=FRAME | header).status_code == 403
+    response = client.get(path + "/interactive", headers=FRAME)
+    assert response.text == src.read_text()
+    assert response.headers["content-type"] == "text/html; charset=utf-8"
+    assert response.headers["cache-control"] == "no-store"
+    policy = response.headers["content-security-policy"].split("; ")
+    assert {
+        "sandbox allow-scripts allow-forms", "default-src 'none'", "connect-src 'none'",
+        "form-action 'none'", "frame-ancestors 'self'", "worker-src blob:",
+    } <= set(policy)
+    original = client.get(path + "/download")
+    assert original.headers["content-type"] == "application/octet-stream"
+    assert original.content == src.read_bytes()
+    assert "script-src 'self'" in original.headers["content-security-policy"]
+    book = load(client, tmp_path / "book.pdf")
+    assert client.get(book + "/interactive", headers=FRAME).status_code == 404
+    st.original_path(path.rsplit("/", 1)[1], "html").unlink()
+    assert client.get(path).json()["preferInteractive"] is False
+    assert client.get(path + "/interactive", headers=FRAME).status_code == 404
+
+
+@pytest.mark.parametrize(("html", "interactive"), [
+    ("<p>Report</p><canvas></canvas><script>draw()</script>", True),
+    ("<p>Report</p><noscript>Enable JS</noscript><script type=module>run()</script>", True),
+    ("<input type=range><output>0</output><script>init()</script>", True),
+    ('<script src="https://example.invalid/mathjax/tex-svg.js"></script><p>$x$</p>', True),
+    ("<p>Article</p><script>console.log('<canvas>')</script>", False),
+    ('<button>Static</button><script type="application/json">{}</script>', False),
+    ("<p>Report</p><!-- <script>test()</script> --><input>", False),
+])
+def test_html_initial_mode(tmp_path, html, interactive):
+    source = tmp_path / "doc.html"
+    source.write_text(html)
+    assert markup.prefer_interactive(source) is interactive
+
+
 def test_invalid_markup_does_not_enter_library(client):
     for name, body in [
         ("invalid.txt", b"Hello"),
         ("empty.md", b" \n "),
         ("binary.html", b"data\0binary"),
         ("broken.markdown", b"\x81"),
-        ("script.html", b"<script>document.write('hi')</script>"),
+        ("empty.html", b"<script></script>"),
+        ("data.html", b'<script type="application/json">42</script>'),
         ("huge.html", b'<p style="font-size:1600px">Cannot fit</p>'),
     ]:
         result = client.post("/api/import", files={"file": (name, body)})

@@ -94,6 +94,21 @@ def test_path_import_is_local_recursive_and_one_time(client, source, tmp_path):
     assert (sub / "1.MD").read_text() == "# Example" and secret.read_text() == "# Outside"
 
 
+def test_lookup_keeps_archived_tabs_original_library_path(client, source):
+    parent = client.post(BASE + "/folders", json={"name": "研究"}).json()["id"]
+    note = source / "record.md"
+    note.write_text("# Original")
+    task = register(client, source, destination=parent)
+    assert finished(client, task["id"])["result"]["added"] == 1
+    original = docs(client)[0]
+    client.put(BASE + "/folders/" + task["folder"], json={"name": "資料"}).raise_for_status()
+    note.write_text("# Updated")
+    assert sync(client, task)["updated"] == 1
+    archived, = client.post(BASE + "/lookup", json=[original["id"]]).json()
+    assert archived["archived"] and archived["folder"] is None
+    assert archived["location"] == "研究/資料/record.md"
+
+
 def test_changed_deleted_and_restored_files_keep_history(client, source):
     sub = source / "sub"
     sub.mkdir()

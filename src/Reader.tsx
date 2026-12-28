@@ -12,6 +12,7 @@ import {
   BookMarked,
   ChevronLeft,
   ChevronRight,
+  CodeXml,
   Eye,
   EyeOff,
   Languages,
@@ -43,6 +44,7 @@ import { Sidebar } from "./Sidebar"
 
 export interface ReaderProps {
   visible: boolean
+  runHtml: () => void
   doc: Doc
   view: View
   history: Position[]
@@ -57,6 +59,54 @@ export interface ReaderProps {
   start: (o: Origin, prompt?: string) => void
   open: (t: Thread) => void
   report: (text: string) => void
+}
+
+export function InteractiveReader({
+  doc, page, close, chat, reload, report,
+}: Pick<ReaderProps, "doc" | "reload" | "report"> & {
+  page: number
+  close: () => void
+  chat?: () => void
+}) {
+  const [revision, setRevision] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const request = useRef<AbortController | null>(null)
+  useEffect(() => () => request.current?.abort(), [])
+  async function refresh() {
+    const { signal } = (request.current = new AbortController())
+    setBusy(true)
+    try {
+      if (await reload(signal)) setRevision((n) => n + 1)
+    } catch (e) {
+      if (!signal.aborted) report("再読み込みできませんでした。" + (e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="reader interactive-reader">
+      <div className="tools">
+        <button className="mode" onClick={close} title="JavaScript を停止してページ表示に戻る">
+          <ArrowLeft />
+          ページ表示に戻る
+        </button>
+        <span className="ellipsis" title="操作中の画面や入力値は会話に送信されません。">
+          会話の参照先はページ表示の p.{page}
+        </span>
+        <div className="group">
+          <Icon name={RefreshCw} title="文書を再読み込み" action={refresh} disabled={busy} />
+          {chat && <Icon name={MessageSquare} title="会話を開く" action={chat} />}
+        </div>
+      </div>
+      <iframe
+        key={revision}
+        title={doc.name + " の JavaScript 表示"}
+        sandbox="allow-scripts allow-forms"
+        referrerPolicy="no-referrer"
+        src={"/api/docs/" + doc.id + "/interactive"}
+      />
+    </section>
+  )
 }
 
 export function Reader(props: ReaderProps) {
@@ -350,6 +400,18 @@ export function Reader(props: ReaderProps) {
       <section className="reader">
         <div className="tools">
           <div className="group">
+            {doc.format === "html" && (
+              <button
+                className="mode run-html"
+                title="信頼できる HTML の JavaScript を隔離して実行します"
+                aria-label="JavaScript 表示"
+                onClick={props.runHtml}
+                disabled={reloading}
+              >
+                <CodeXml />
+                <span>JavaScript 表示</span>
+              </button>
+            )}
             {!view.rail && <Icon name={PanelLeft} title="ページ一覧" action={showThumbnails} />}
             <Icon
               id="prev"
